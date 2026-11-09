@@ -53,6 +53,71 @@ pub fn format_legacy_public(key: &[u8; 33]) -> String {
     format!("EOS{}", bs58::encode(raw).into_string())
 }
 
+/// `SIG_K1_…` -> fc's 65-byte compact signature (`header || r || s`), checksum verified.
+pub fn parse_signature_k1(s: &str) -> Result<[u8; 65], String> {
+    let b58 = s
+        .strip_prefix("SIG_K1_")
+        .ok_or_else(|| format!("{s:.16}… is not a K1 signature (SIG_K1_…)"))?;
+    let raw = bs58::decode(b58)
+        .into_vec()
+        .map_err(|e| format!("signature base58: {e}"))?;
+    if raw.len() != 69 || ripemd_check(&raw[..65], b"K1") != raw[65..] {
+        return Err(format!(
+            "{s:.16}… is not a valid K1 signature (length or checksum)"
+        ));
+    }
+    Ok(raw[..65].try_into().expect("65 bytes"))
+}
+
+/// fc's canonical-signature predicate: no high top bit and no unnecessary leading zero on r or s.
+fn is_canonical(c: &[u8; 65]) -> bool {
+    (c[1] & 0x80) == 0
+        && !(c[1] == 0 && (c[2] & 0x80) == 0)
+        && (c[33] & 0x80) == 0
+        && !(c[33] == 0 && (c[34] & 0x80) == 0)
+}
+
+/// The compressed public key that produced the compact K1 signature `sig` over the 32-byte `digest`, with fc's
+/// rules: header in 27..35 (recovery id = (header - 27) & 3) and the canonical predicate enforced.
+pub fn recover_k1(sig: &[u8; 65], digest: &[u8; 32]) -> Result<[u8; 33], String> {
+    use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+    if !(27..35).contains(&sig[0]) {
+        return Err(format!("signature header {} is outside 27..35", sig[0]));
+    }
+    if !is_canonical(sig) {
+        return Err("signature is not canonical".into());
+    }
+    let recid = RecoveryId::try_from(((sig[0] as i32) - 27) & 3).map_err(|e| e.to_string())?;
+    let rs = RecoverableSignature::from_compact(&sig[1..], recid).map_err(|e| e.to_string())?;
+    let key = Secp256k1::verification_only()
+        .recover_ecdsa(&secp256k1::Message::from_digest(*digest), &rs)
+        .map_err(|e| format!("signature does not recover: {e}"))?;
+    Ok(key.serialize())
+}
+
+/// Sign `digest` with a 32-byte secret as fc does (`sign_compact` with a canonical retry): `SIG_K1_…`. Fixtures
+/// and cross-checks only; the agent never holds a producer key.
+pub fn sign_k1(secret: &[u8; 32], digest: &[u8; 32]) -> Result<String, String> {
+    let sk = SecretKey::from_byte_array(secret).map_err(|e| e.to_string())?;
+    let secp = Secp256k1::signing_only();
+    let msg = secp256k1::Message::from_digest(*digest);
+    for counter in 0u32..1000 {
+        let mut nonce = [0u8; 32];
+        nonce[..4].copy_from_slice(&counter.to_le_bytes());
+        let rs = secp.sign_ecdsa_recoverable_with_noncedata(&msg, &sk, &nonce);
+        let (recid, rs64) = rs.serialize_compact();
+        let mut c = [0u8; 65];
+        c[0] = 27 + 4 + i32::from(recid) as u8;
+        c[1..].copy_from_slice(&rs64);
+        if is_canonical(&c) {
+            let mut raw = c.to_vec();
+            raw.extend_from_slice(&ripemd_check(&c, b"K1"));
+            return Ok(format!("SIG_K1_{}", bs58::encode(raw).into_string()));
+        }
+    }
+    Err("no canonical signature found".into())
+}
+
 /// 32-byte secret -> `PVT_K1_…` (fixtures and tooling).
 pub fn format_private_k1(secret: &[u8; 32]) -> String {
     let mut raw = secret.to_vec();

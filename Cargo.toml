@@ -22,7 +22,7 @@ wasmparser = "0.245"
 bs58 = "0.5"
 ripemd = "0.1"
 # Producer signing-key preflight: derive the public key of the chain config's producer_key.
-secp256k1 = "0.30"
+secp256k1 = { version = "0.30", features = ["recovery"] }
 
 # Linked PulseVM crates: only the snapshot reader (scan-contracts) and the
 # interim fork importer (import_backend = "fork") use them. Pinned to an exact
