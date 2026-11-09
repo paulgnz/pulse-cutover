@@ -2,15 +2,20 @@
 # (docs/HALT-CEREMONY.md). Install as /etc/systemd/system/xpr-cutover-voter.service; then in the ceremony config:
 #   voter_config       = "/etc/xpr-cutover-voter/config.json"
 #   voter_restart_cmd  = "systemctl restart xpr-cutover-voter"
-#   voter_check_cmd    = "/usr/local/bin/halt-voter-check.sh {voter_config}"   (see docs/HALT-CEREMONY.md)
+#   voter_check_cmd    = "/usr/local/bin/halt-voter-check.sh --config {voter_config} --genesis {migration_genesis} --phase {phase}"
 #   voter_stop_cmd     = "systemctl stop xpr-cutover-voter"
 #   voter_stopped_cmd  = "! systemctl is-active --quiet xpr-cutover-voter"
 #
 # Paths:
 # - config, roster and key files in /etc/xpr-cutover-voter, owned by the voter user (keys 0600);
 # - confirmation.out_file in the state directory below (/var/lib/xpr-cutover-voter);
-# - the migration genesis the agent writes lives in [upstream] work_dir: that directory and its parents must be
-#   traversable (o+x) and the genesis readable by this user, and it must not be under /home (ProtectHome).
+# - the migration genesis the agent writes lives in [upstream] work_dir (examples/ceremony.toml:
+#   /var/lib/pulse-cutover/upstream): that directory and its parents must be traversable (o+x) and the genesis readable
+#   by this user. ProtectHome=true hides /home, /root and /run/user from this unit, so never put it there.
+# - create the user and directories once:
+#     useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin cutover-voter
+#     install -d -o cutover-voter -g cutover-voter -m 0750 /etc/xpr-cutover-voter
+#   and run `--preflight` as that user: sudo -u cutover-voter xpr_cutover_voter --config ... --preflight
 [Unit]
 Description=Halt ceremony voter (signs the declaration and the confirmation with the block-signing key)
 After=network-online.target

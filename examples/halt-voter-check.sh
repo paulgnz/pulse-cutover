@@ -1,17 +1,41 @@
 #!/usr/bin/env bash
-# halt_ceremony.voter_check_cmd example (docs/HALT-CEREMONY.md): exit 0 only when the voter unit is running AND started
-# after its config file was last written, i.e. it has read the values the agent just wrote (the voter reads its config
-# only at start). Usage: halt-voter-check.sh <voter config> [unit]   (default unit: xpr-cutover-voter)
+# halt_ceremony.voter_check_cmd example (docs/HALT-CEREMONY.md):
+#   halt-voter-check.sh --config <voter config> [--genesis <migration genesis>] [--phase checkpoint|platform] [--unit U]
+# Exit 0 only when:
+#   - the voter unit (default xpr-cutover-voter) is active and started after its config was last written (the voter
+#     reads its config only at start), and is still running two seconds later;
+#   - with --genesis: the unit's user can read the migration genesis the agent wrote (ProtectHome hides /root and /home);
+#   - with --phase platform: its log since that start does not show the known upstream defect "producer pause
+#     unverified: true" (the voter then never signs). The agent separately waits for the voter's out_file.
+# Timezone-independent: the unit's start time is read in UTC.
 set -euo pipefail
-CONFIG="$1"
-UNIT="${2:-xpr-cutover-voter}"
+CONFIG="" GENESIS="" PHASE="" UNIT="xpr-cutover-voter"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) CONFIG="$2"; shift 2;;
+    --genesis) GENESIS="$2"; shift 2;;
+    --phase) PHASE="$2"; shift 2;;
+    --unit) UNIT="$2"; shift 2;;
+    *) echo "unknown argument $1" >&2; exit 2;;
+  esac
+done
+[ -n "$CONFIG" ] || { echo "--config is required" >&2; exit 2; }
 systemctl is-active --quiet "$UNIT" || { echo "$UNIT is not active"; exit 1; }
-STARTED=$(systemctl show -p ExecMainStartTimestamp --value "$UNIT")
+STARTED=$(TZ=UTC systemctl show -p ExecMainStartTimestamp --value "$UNIT")
 [ -n "$STARTED" ] || { echo "$UNIT has no start time"; exit 1; }
-STARTED_AT=$(date -d "$STARTED" +%s)
+STARTED_AT=$(TZ=UTC date -d "$STARTED" +%s)
 WRITTEN_AT=$(stat -c %Y "$CONFIG")
 [ "$STARTED_AT" -ge "$WRITTEN_AT" ] || { echo "$UNIT started before $CONFIG was written"; exit 1; }
-# The voter keeps running only with a valid config: give it a moment, then check again.
+if [ -n "$GENESIS" ]; then
+  VOTER_USER=$(systemctl show -p User --value "$UNIT")
+  runuser -u "${VOTER_USER:-root}" -- test -r "$GENESIS" \
+    || { echo "$UNIT's user ${VOTER_USER:-root} cannot read $GENESIS (not under /root or /home; check the directory modes)"; exit 1; }
+fi
 sleep 2
 systemctl is-active --quiet "$UNIT" || { echo "$UNIT stopped after start (see journalctl -u $UNIT)"; exit 1; }
+if [ "$PHASE" = "platform" ] \
+   && journalctl -u "$UNIT" --since "@$STARTED_AT" --no-pager -o cat 2>/dev/null | grep -q 'producer pause unverified: true'; then
+  echo "$UNIT runs but cannot sign: its log shows 'producer pause unverified: true' (known upstream voter defect)"
+  exit 1
+fi
 echo "$UNIT running with the current config"

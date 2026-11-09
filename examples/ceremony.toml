@@ -182,7 +182,10 @@ auto_rollback = true                 # on abort BEFORE ignition: resume the sour
 # [upstream] — the official import pipeline (import_backend = "upstream").
 # -----------------------------------------------------------------------------
 # [upstream]
-# work_dir = "/root/cutover-rehearsal/upstream"   # REQUIRED. export/import scratch root
+# work_dir = "/var/lib/pulse-cutover/upstream"   # REQUIRED. export/import scratch root. With [halt_ceremony] the voter
+                                                 # reads the migration genesis written here: keep it out of /root and
+                                                 # /home (the voter unit's ProtectHome hides both) and traversable by
+                                                 # the voter's user
 # export_cmd = "docker run --rm ... export.sh --snapshot {snapshot} --work-dir {export_dir}/work ..."   # REQUIRED
 # export_image = "leap-sidecar@sha256:<64 hex>" # READINESS DRILL only: the Leap 5.0.3 sidecar image BY DIGEST; a drill never
                                                  # runs export_cmd (shell) but a fixed `docker run` argument vector
@@ -322,6 +325,10 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # stop_height = 0                                # the agreed stop height P (written by `await` from the SIGNED event's
                                                  # stop_height: coord.mjs event --stop-height P). 0 = not known yet
                                                  # (an await base config); `run` refuses 0
+# declaration_window_blocks = 4000              # K: declaration votes may land this many blocks before H (>= H - the
+                                                 # block of init); {max_declaration_lag}, {decl_from} = H - K
+# confirmation_lag_blocks = 180                  # J: >= P - H; {max_confirmation_lag} (recorded; with the file drop no
+                                                 # confirmation inclusion is recorded, so it bounds nothing)
 # declaration_digest = "<64 hex>"              # the declaration the producers vote on (written by `await` from the SIGNED
                                                  # event: coord.mjs event --declaration-digest). `run` refuses none
 # schedule_version = 0                           # the frozen schedule's version (SIGNED event: --schedule-version)
@@ -347,9 +354,11 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
                                                  # required by the production profile)
 # voter_manual_restart = false                   # no voter_restart_cmd: the operator restarts the voter by hand and the
                                                  # agent waits for voter_check_cmd (default false)
-# voter_check_cmd = "/usr/local/bin/halt-voter-check.sh {voter_config}"   # exits 0 once the voter runs with the values
+# voter_check_cmd = "/usr/local/bin/halt-voter-check.sh --config {voter_config} --genesis {migration_genesis} --phase {phase}"   # exits 0 once the voter runs with the values
                                                  # just written; polled after each restart. Placeholders {voter_config},
-                                                 # {checkpoint_sha256}, {migration_genesis}, {platform_chain_id}. Required
+                                                 # {checkpoint_sha256}, {migration_genesis}, {platform_chain_id}, {phase}
+                                                 # (checkpoint | platform). After the second feed the agent also waits
+                                                 # for the voter's out_file (running is not signing). Required
                                                  # by the production profile and by voter_manual_restart
 # voter_check_timeout_secs = 120                 # how long voter_check_cmd may take to pass (default 120)
 # voter_stop_cmd = "systemctl stop xpr-cutover-voter"   # run first on every abort (a running voter pauses its producer
@@ -368,8 +377,8 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
 # manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
                                                  # before ignition (empty = a production-profile problem)
-#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from <H-K> --to <H-1> --singleton-block <H-1> --out {fragment} --declare-out /var/lib/pulse-cutover/declaration-{h}.json",
-#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration /var/lib/pulse-cutover/declaration-{h}.json --confirmation {confirmation} --max-declaration-lag <K> --max-confirmation-lag <J> --contract-ceremony {fragment} --schedule-version <v> --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
+#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from {decl_from} --to {decl_to} --singleton-block {singleton_block} --out {fragment} --declare-out {declaration}",
+#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration {declaration} --confirmation {confirmation} --max-declaration-lag {max_declaration_lag} --max-confirmation-lag {max_confirmation_lag} --contract-ceremony {fragment} --schedule-version {schedule_version} --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
 #   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {platform_chain_id} --deferred-sidecar {sidecar}",
-# ]                                              # placeholders, K and J: docs/HALT-CEREMONY.md (K >= H - the block of init,
-                                                 # J >= P - H + the blocks chain creation and signing take)
+# ]                                              # every value comes from the event and this config: nothing to edit per
+                                                 # host or round (placeholders: docs/HALT-CEREMONY.md)
