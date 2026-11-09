@@ -42,6 +42,17 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   all this node's own (declaration digest, platform id, and the successor id via `successor_id_cmd`); a quorum of
   another platform id is named at the deadline. `halt-capture` keeps watching until P is irreversible and the manifest
   step re-checks block P. The voter's pause must hold for one producer turn (`quiescence_min_ms`, default 6000 ms).
+- From a second review: the arming record binds the halt mode and its parameters, and a config that disagrees is
+  refused on `run`, `rollback` and `join`; the agent never resumes the producer in this mode except on the operator's
+  forced rollback, which now resumes and unlocks even without `on_abort`; STRANDED and HALTED both keep re-asserting
+  the lock until the agent is stopped, and the confirmation wait and manifest commands keep the seal; every abort
+  stops the voter first (`voter_stop_cmd`, `voter_stopped_cmd`); the voter config keeps its owner and group, and each
+  restart is verified (`voter_check_cmd`, or `voter_manual_restart`); confirmation signatures are verified against the
+  frozen schedule in H's header state over the upstream confirmation digest (`--print-digests` cross-check), so a bad
+  file cannot veto a valid quorum; `successor_id_cmd` is required; `halt-capture` completes on a stable P with the
+  producer paused, reconciles every captured block, and accepts the base config; quiescence defaults to one schedule
+  round; `join` is refused; examples for the voter config, roster, unit and check script; `cutover.sh abort` prints
+  the halt-mode steps.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 

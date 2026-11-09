@@ -329,8 +329,10 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
                                                  # finality lag: P - H >= 2 x (head - LIB) + 12 (default 12)
 # pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
                                                  # the head still, or the ceremony aborts (default 1800)
-# quiescence_min_ms = 6000                       # the paused head must stay still this long: one producer turn (12 blocks x
-                                                 # 500 ms). quiescence_polls is raised to cover it (default 6000)
+# quiescence_min_ms = 126000                     # the paused head must stay still this long (quiescence_polls is raised to
+                                                 # cover it). Default: one schedule round, committee_size x 12 blocks x
+                                                 # 500 ms (126000 for 21; 24000 for a 4-producer rehearsal); shorter is a
+                                                 # production-profile problem
 # ceremony_contract = "cutover"                  # the ceremony contract account: right before the freeze its `ceremony`
                                                  # row must show the declaration for H FINALIZED, or the freeze is refused
                                                  # (the lock would refuse the remaining votes). Unset = no check
@@ -341,20 +343,33 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
                                                  # OWN checkpoint sha256 and migration genesis path into
                                                  # confirmation.checkpoint_sha256 / confirmation.migration_genesis
                                                  # (unset = by hand; a production-profile problem)
-# voter_restart_cmd = "systemctl restart xpr-cutover-voter"   # restarts the voter after that write (needs voter_config)
+# voter_restart_cmd = "systemctl restart xpr-cutover-voter"   # restarts the voter after each write (needs voter_config;
+                                                 # required by the production profile)
+# voter_manual_restart = false                   # no voter_restart_cmd: the operator restarts the voter by hand and the
+                                                 # agent waits for voter_check_cmd (default false)
+# voter_check_cmd = "/usr/local/bin/halt-voter-check.sh {voter_config}"   # exits 0 once the voter runs with the values
+                                                 # just written; polled after each restart. Placeholders {voter_config},
+                                                 # {checkpoint_sha256}, {migration_genesis}, {platform_chain_id}. Required
+                                                 # by the production profile and by voter_manual_restart
+# voter_check_timeout_secs = 120                 # how long voter_check_cmd may take to pass (default 120)
+# voter_stop_cmd = "systemctl stop xpr-cutover-voter"   # run first on every abort (a running voter pauses its producer
+                                                 # at P once the declaration finalizes); required by the production profile
+# voter_stopped_cmd = "! systemctl is-active --quiet xpr-cutover-voter"   # optional: exits 0 only when the voter is down
+# capture_stable_polls = 10                      # halt-capture is complete once every pair is captured and reconciled,
+                                                 # the producer reports paused and block P's id stayed the same this many
+                                                 # polls (default 10)
 # confirmations_dir = "/var/lib/pulse-cutover/halt-confirmations"   # REQUIRED. file drop: the producers' single-signature
                                                  # confirmation files (or one merged file). No network coordinator source
 # committee_size = 21                            # the size of the frozen schedule the declaration names (not the number of
                                                  # hosts); quorum = strictly more than 2/3: 21 -> 15, 4 -> 3, 1 -> 1
                                                  # (default 21)
-# successor_id_cmd = "/opt/pulsevm/bin/xpr_halt_ceremony chain-id --genesis {genesis}"   # the successor chain id from
-                                                 # this node's own genesis (last 64-hex line); unset = left to the
-                                                 # verify command (a production-profile problem)
+# successor_id_cmd = "/opt/pulsevm/bin/xpr_halt_ceremony chain-id --genesis {genesis}"   # REQUIRED. the successor
+                                                 # chain id from this node's own genesis (last 64-hex line)
 # confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
 # manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
                                                  # before ignition (empty = a production-profile problem)
 #   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from <H-K> --to <H-1> --singleton-block <H-1> --out {fragment} --declare-out /var/lib/pulse-cutover/declaration-{h}.json",
 #   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration /var/lib/pulse-cutover/declaration-{h}.json --confirmation {confirmation} --max-declaration-lag <K> --max-confirmation-lag <J> --contract-ceremony {fragment} --schedule-version <v> --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
-#   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {blockchain_id} --deferred-sidecar {sidecar}",
+#   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {platform_chain_id} --deferred-sidecar {sidecar}",
 # ]                                              # placeholders, K and J: docs/HALT-CEREMONY.md (K >= H - the block of init,
                                                  # J >= P - H + the blocks chain creation and signing take)

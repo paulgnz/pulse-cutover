@@ -224,7 +224,7 @@ pulse-cutover beacon --config ceremony.toml [--once]   # readiness + evidence to
 pulse-cutover await  --config ceremony.toml         # arm from the coordinator's SIGNED event ([coordination])
 pulse-cutover verify --snapshot snap.bin [--cpu-scale 143] [--golden g.txt | --capture g.txt]   # CPU/RAM heavy
 pulse-cutover halt-capture --config ceremony.toml [--check]   # [halt_ceremony]: capture blocks + header states H..P
-pulse-cutover halt-confirmations --config ceremony.toml [--out f] [--new-chain-id HEX]   # [halt_ceremony]: merge confirmation files
+pulse-cutover halt-confirmations --config ceremony.toml [--out f] [--new-chain-id HEX] [--print-digests]   # [halt_ceremony]: merge confirmation files
 ```
 
 `halt-capture` and `halt-confirmations` read the chain and the confirmation files and write only their own output
@@ -261,8 +261,8 @@ override (`rehearsal_allow_chain_id_change`, `rehearsal_allow_compare_mismatch`)
 `post_live_max_idle_secs = 0`, no `post_live_probe_cmd`, no state comparison (upstream `compare_bin`; fork
 `golden_roots`), and in producer mode a missing `on_freeze` / `post_ignite` / `on_live` / `on_abort` hook,
 `pause_at_h`, the `quiesce_cmd` stand-in, or the admission lock turned off; with `[halt_ceremony]` also a missing
-`ceremony_contract`, `voter_config`, `successor_id_cmd` or `manifest_cmds`, or a `quiescence_min_ms` below one
-producer turn ([HALT-CEREMONY.md](HALT-CEREMONY.md)). A rehearsal is journaled, shown by
+`ceremony_contract`, `voter_config`, `voter_restart_cmd`, `voter_check_cmd`, `voter_stop_cmd` or `manifest_cmds`, or a
+`quiescence_min_ms` below one schedule round ([HALT-CEREMONY.md](HALT-CEREMONY.md)). A rehearsal is journaled, shown by
 `status`, reported as the beacon setup check `rehearsal_overrides` (mission control labels it REHEARSAL) and refused
 for XPR mainnet. The example configs are all rehearsals. For a real cut the operator's `on_freeze` must close
 **every** write path into the producer's nodeos (public and private APIs, relays, bots and other direct clients); the

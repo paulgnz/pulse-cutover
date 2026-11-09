@@ -67,6 +67,16 @@ case "$CMD" in
       3)
         echo "  REFUSED: NOT rolled back. The agent is stopped; the source was NOT resumed and public routing was NOT reverted."
         echo "  Read the reason above."
+        if grep -qE '^\[halt_ceremony\]' "$CONFIG"; then
+          # The halt ceremony (docs/HALT-CEREMONY.md): the voter is still armed and nothing re-asserts the lock now.
+          echo "  HALT CEREMONY: nothing re-asserts the producer's admission lock now that the agent is stopped."
+          echo "  1. Stop this producer's voter (systemctl stop <voter unit>) and confirm it is stopped: while it runs it"
+          echo "     re-pauses the producer, and at P it pauses it into reopened writes."
+          echo "  2. Then: ./cutover.sh abort --force-stranded --i-understand"
+          echo "     (resumes the producer, restores its whitelist and reopens writes; journaled)."
+          echo "journal: $(tomlget journal_path)"
+          exit "$RC"
+        fi
         echo "  - 'ignition may have started': ONLY if the coordinator has confirmed a fleet-wide rollback, run"
         echo "      ./cutover.sh abort --force-after-ignite"
         echo "  - 'STRANDED' (a coordinated producer: peers may have created or ignited the new chain): the node is sealed"
