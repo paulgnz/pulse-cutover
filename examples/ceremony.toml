@@ -322,10 +322,15 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # stop_height = 0                                # the agreed stop height P (written by `await` from the SIGNED event's
                                                  # stop_height: coord.mjs event --stop-height P). 0 = not known yet
                                                  # (an await base config); `run` refuses 0
+# declaration_digest = "<64 hex>"              # the declaration the producers vote on (written by `await` from the SIGNED
+                                                 # event: coord.mjs event --declaration-digest). `run` refuses none
+# schedule_version = 0                           # the frozen schedule's version (SIGNED event: --schedule-version)
 # min_stop_window_blocks = 12                    # P - H must be at least this (and at most 4096). Set it from the measured
                                                  # finality lag: P - H >= 2 x (head - LIB) + 12 (default 12)
 # pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
                                                  # the head still, or the ceremony aborts (default 1800)
+# quiescence_min_ms = 6000                       # the paused head must stay still this long: one producer turn (12 blocks x
+                                                 # 500 ms). quiescence_polls is raised to cover it (default 6000)
 # ceremony_contract = "cutover"                  # the ceremony contract account: right before the freeze its `ceremony`
                                                  # row must show the declaration for H FINALIZED, or the freeze is refused
                                                  # (the lock would refuse the remaining votes). Unset = no check
@@ -339,12 +344,17 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # voter_restart_cmd = "systemctl restart xpr-cutover-voter"   # restarts the voter after that write (needs voter_config)
 # confirmations_dir = "/var/lib/pulse-cutover/halt-confirmations"   # REQUIRED. file drop: the producers' single-signature
                                                  # confirmation files (or one merged file). No network coordinator source
-# committee_size = 21                            # the frozen active schedule's size; quorum = strictly more than 2/3
-                                                 # (15 of 21) (default 21)
+# committee_size = 21                            # the size of the frozen schedule the declaration names (not the number of
+                                                 # hosts); quorum = strictly more than 2/3: 21 -> 15, 4 -> 3, 1 -> 1
+                                                 # (default 21)
+# successor_id_cmd = "/opt/pulsevm/bin/xpr_halt_ceremony chain-id --genesis {genesis}"   # the successor chain id from
+                                                 # this node's own genesis (last 64-hex line); unset = left to the
+                                                 # verify command (a production-profile problem)
 # confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
 # manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
                                                  # before ignition (empty = a production-profile problem)
-#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from <H-K> --to <H-1> --singleton-block <H-1> --out {fragment}",
-#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration /etc/pulse-cutover/declaration.json --confirmation {confirmation} --contract-ceremony {fragment} --schedule-version <v> --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
+#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from <H-K> --to <H-1> --singleton-block <H-1> --out {fragment} --declare-out /var/lib/pulse-cutover/declaration-{h}.json",
+#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration /var/lib/pulse-cutover/declaration-{h}.json --confirmation {confirmation} --max-declaration-lag <K> --max-confirmation-lag <J> --contract-ceremony {fragment} --schedule-version <v> --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
 #   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {blockchain_id} --deferred-sidecar {sidecar}",
-# ]                                              # placeholders: docs/HALT-CEREMONY.md
+# ]                                              # placeholders, K and J: docs/HALT-CEREMONY.md (K >= H - the block of init,
+                                                 # J >= P - H + the blocks chain creation and signing take)

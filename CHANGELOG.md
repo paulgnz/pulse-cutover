@@ -19,8 +19,7 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
 - The agent no longer pauses the producer: after the H snapshot lands it keeps the admission lock and the edge freeze
   and waits, bounded by `pause_timeout_secs`, until the head is at or past P, the producer reports paused (its voter
   paused it) and the head is still; that pause is adopted, never resumed by the agent. The emptiness audit covers H+1
-  up to the actual paused head. On timeout a producing source is reopened (lock lifted, `on_abort`); a source the
-  voter holds paused strands.
+  up to the actual paused head.
 - The upstream import (and the readiness drill's) gets `--leap-snapshot <the H snapshot>`: the halt ceremony branch's
   converter refuses a checkpoint without it. Without the mode the argument vector is unchanged.
 - The chain config carries `migration_local_checkpoint_sha256` = this node's own checkpoint sha256.
@@ -31,9 +30,20 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   failure halts before ignition. The result is journaled, then replaces the boot manifest, and its sha256 becomes the
   journaled `boot_manifest_sha256`.
 - New commands: `pulse-cutover halt-capture` (blocks and header states H..P while still reversible; resumable;
-  `--check`) and `pulse-cutover halt-confirmations` (merge, refuse duplicates, count against the quorum).
-- Not implemented: a network coordinator source for confirmations, feeding the platform id to the voter, `join` in
-  this mode. Not run against live nodes or the real upstream tools yet.
+  `--check`) and `pulse-cutover halt-confirmations` (merge, list ignored files and skipped checks, count against the
+  quorum).
+- From review: the event also signs the `declaration_digest` and `schedule_version`, and the declaration check compares
+  the contract row's digest, source chain, H and schedule version, not only `finalized`. Past the freeze every failure
+  before chain creation STRANDS with the lock and edge freeze held (re-asserted while the agent runs); a plain
+  `rollback` refuses until the operator stops the voter and passes `--force-stranded --i-understand`; a producer found
+  unpaused after P is re-locked and left to its voter. After chain creation the agent writes its own blockchain id (hex)
+  into the voter as `confirmation.platform_chain_id` and restarts it. Confirmations are collected tolerantly (grouped
+  by body, unreadable files retried, ignored files journaled, duplicates counted once) against expectations that are
+  all this node's own (declaration digest, platform id, and the successor id via `successor_id_cmd`); a quorum of
+  another platform id is named at the deadline. `halt-capture` keeps watching until P is irreversible and the manifest
+  step re-checks block P. The voter's pause must hold for one producer turn (`quiescence_min_ms`, default 6000 ms).
+- Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
+  the real upstream tools yet.
 
 ## v0.5.0-rc.33 (2026-10-21)
 
