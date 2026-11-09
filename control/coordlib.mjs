@@ -14,6 +14,9 @@
 //     --producer-gate yes           rc.33: bind every producer that could produce before the pause (needs `schedule`, the
 //                                   source's get_producer_schedule answer, which coord.mjs reads from --source-rpc), with
 //     [--standby a,b] [--cover name:member,…] [--min-agent-version 0.5.0-rc.33]   (see producerGate below)
+//     --stop-height P               the upstream halt ceremony's agreed stop height (P > H; P - H within 1..=4096 here,
+//                                   each agent also applies its own min_stop_window_blocks); required by, and only
+//                                   accepted by, agents with a [halt_ceremony] section (docs/HALT-CEREMONY.md)
 //   Without them an event carries no roster, and the agent's fleet gate falls back to the legacy
 //   "quorum of whoever reports" (or no gate at all), which is not fleet agreement.
 import { createHash } from 'node:crypto';
@@ -61,6 +64,12 @@ export function eventPayload(a, now = Date.now(), { schedule } = {}) {
     if (!a['target-chain-id']) throw new Error('an XPR MAINNET event must pin the new chain_id: --target-chain-id <64 hex>');
     if (a['target-chain-id'].toLowerCase() === XPR_MAINNET_CHAIN_ID) throw new Error('--target-chain-id is the source chain_id: the cutover moves to a NEW chain_id');
   }
+  // The upstream halt ceremony's agreed stop height P, signed next to H.
+  if (a['stop-height'] !== undefined) {
+    if (!/^[1-9]\d{0,11}$/.test(String(a['stop-height']))) throw new Error('--stop-height must be a positive block number');
+    const w = Number(a['stop-height']) - Number(a.h);
+    if (w < 1 || w > 4096) throw new Error(`--stop-height ${a['stop-height']} must be 1..4096 blocks past --h ${a.h}`);
+  }
   let gate = null;
   if (a['producer-gate'] === 'yes') {
     if (!roster) throw new Error('--producer-gate needs --roster (the agents that cover the schedule)');
@@ -84,6 +93,7 @@ export function eventPayload(a, now = Date.now(), { schedule } = {}) {
     // rc.31: the fleet-wide early-abort setting (off unless the coordinator signs it on).
     ...(a['early-abort'] === 'yes' ? { early_abort: true } : {}),
     ...(a['target-chain-id'] ? { target_chain_id: a['target-chain-id'].toLowerCase() } : {}),
+    ...(a['stop-height'] !== undefined ? { stop_height: Number(a['stop-height']) } : {}),
     // rc.33: the all-producers gate (src/producer_gate.rs).
     ...(gate ? { producer_gate: gate } : {}),
     issued_at_ms: now,

@@ -25,6 +25,8 @@
 //!   release_sha256  the PulseVM plugin build; rejected if `target.plugin_path` hashes differently
 //!                   or is not set (an unverifiable plugin refuses the event)
 //!   snapshot_sha256 the expected cut snapshot hash, once known (becomes snapshot.expected_sha256)
+//!   stop_height     the upstream halt ceremony's agreed stop height P (becomes halt_ceremony.stop_height); required
+//!                   by a node with [halt_ceremony], refused by one without (docs/HALT-CEREMONY.md)
 //! XPR mainnet (RISK-REGISTER D-10): the event must name `chain_id` and `h`; at a fresh ARM the agent re-fetches
 //! it from the relay, re-verifies the signature and the payload hash, and requires it to bind this node's source
 //! chain, H, roster and quorum (`mainnet_event_problems`). Events without chain_id still load elsewhere.
@@ -195,6 +197,37 @@ pub fn validate_event(
         }
         None => {}
     }
+    // The halt ceremony's agreed stop height P, signed next to H: a [halt_ceremony] node needs it, and a node without
+    // that section must not follow an event whose producers stop at P (the fleet would run two procedures).
+    match (
+        ev.get("stop_height").filter(|v| !v.is_null()),
+        &cfg.halt_ceremony,
+    ) {
+        (Some(p), Some(hc)) => {
+            let p = p
+                .as_u64()
+                .ok_or("event stop_height is not a block number")?;
+            crate::halt::check_stop_height(h, p, hc.min_stop_window_blocks)
+                .map_err(|e| format!("event {e}"))?;
+            if hc.stop_height > 0 && hc.stop_height != p {
+                return Err(format!(
+                    "event stop_height {p} ≠ local halt_ceremony.stop_height {}",
+                    hc.stop_height
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            return Err("event has no stop_height: a [halt_ceremony] node needs the agreed stop height P in the \
+                        signed event (coord.mjs event --stop-height)"
+                .into())
+        }
+        (Some(_), None) => {
+            return Err("event pins a stop_height (the upstream halt ceremony) but this node has no [halt_ceremony] \
+                        section"
+                .into())
+        }
+        (None, None) => {}
+    }
     // rc.33: the all-producers gate. Malformed, unhashed, uncovered or newer than this agent: refused. A real
     // (non-rehearsal) producer ceremony needs one.
     match ev.get("producer_gate").filter(|g| !g.is_null()) {
@@ -302,6 +335,8 @@ pub fn mainnet_binding(cfg: &Config, chain_id: &str) -> Value {
         "target_chain_id": cfg.ceremony.target_chain_id.as_ref().map(|t| t.to_lowercase()),
         // rc.33: the all-producers gate (null when the event has none).
         "producer_gate_sha256": co.and_then(|c| c.producer_gate.as_ref().map(|g| g.sha256.to_lowercase())),
+        // The halt ceremony's agreed stop height P (null without [halt_ceremony]).
+        "stop_height": cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height),
     })
 }
 
@@ -331,7 +366,7 @@ pub fn mainnet_binding_problem(
         Some(b) => {
             let now = mainnet_binding(cfg, chain);
             let fields = ["event_id", "event_hash", "network", "chain_id", "h", "roster_sha256", "quorum", "early_abort",
-                "producer_gate_sha256", "target_chain_id"];
+                "producer_gate_sha256", "target_chain_id", "stop_height"];
             // A binding journaled before rc.31 has no early_abort: it was off.
             let off = json!(false);
             let get = |v: &Value, f: &str| -> Value {
@@ -559,6 +594,16 @@ pub fn mainnet_event_problems(
             .is_some_and(|t| t.eq_ignore_ascii_case(source_chain_id))
     {
         out.push("the signed event's target_chain_id is the source chain_id: the cutover moves to a NEW chain_id".into());
+    }
+    // The halt ceremony's stop height P is the signed one.
+    let signed_p = ev["stop_height"].as_u64();
+    let cfg_p = cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height);
+    if signed_p != cfg_p {
+        out.push(format!(
+            "the signed event's stop_height ({}) is not halt_ceremony.stop_height ({})",
+            signed_p.map(|p| p.to_string()).as_deref().unwrap_or("none"),
+            cfg_p.map(|p| p.to_string()).as_deref().unwrap_or("none")
+        ));
     }
     // rc.33: the config's producer gate is the signed one.
     let signed_gate = ev["producer_gate"]["sha256"]
@@ -828,6 +873,16 @@ pub fn derived_config(
         None => {
             cer.remove("target_chain_id");
         }
+    }
+    // The halt ceremony's agreed stop height P (validated by `validate_event`).
+    if let Some(p) = ev["stop_height"].as_u64() {
+        let hc = doc
+            .get_mut("halt_ceremony")
+            .and_then(|v| v.as_table_mut())
+            .ok_or("the event pins a stop_height but the config has no [halt_ceremony]")?;
+        hc.insert("stop_height".into(), toml::Value::Integer(p as i64));
+    } else if let Some(hc) = doc.get_mut("halt_ceremony").and_then(|v| v.as_table_mut()) {
+        hc.remove("stop_height");
     }
     let co = doc["coordination"]
         .as_table_mut()
@@ -1400,6 +1455,126 @@ mod tests {
             "journal_path = \"{}/journal.jsonl\"\n[ceremony]\nprofile = \"readiness\"\n[source]\nrpc_url = \"http://m\"\nproducer_api_url = \"http://m\"\n\
              [snapshot]\nstaged_path = \"/s\"\n[target]\nmetalgo_unit = \"m\"\nrpc_url = \"http://m\"\n", dir.display())).unwrap();
         Config::load(&p).unwrap()
+    }
+
+    /// A readiness-profile config (validation of the ceremony sections skipped), api mode (no roster or gate needed by
+    /// `validate_event`), with `extra` appended.
+    fn halt_event_cfg(dir: &Path, name: &str, extra: &str) -> Config {
+        let p = dir.join(name);
+        std::fs::write(&p, format!(
+            "journal_path = \"{}/journal.jsonl\"\n[ceremony]\nprofile = \"readiness\"\nmode = \"api\"\n[source]\nrpc_url = \"http://m\"\nproducer_api_url = \"http://m\"\n\
+             [snapshot]\nstaged_path = \"/s\"\n[target]\nmetalgo_unit = \"m\"\nrpc_url = \"http://m\"\n{extra}", dir.display())).unwrap();
+        Config::load(&p).unwrap()
+    }
+
+    const HALT_SECTION: &str =
+        "[halt_ceremony]\ncapture_dir = \"/cap\"\nconfirmations_dir = \"/conf\"\nmin_stop_window_blocks = 50\n";
+
+    #[test]
+    fn halt_event_needs_a_valid_signed_stop_height_on_a_halt_ceremony_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = halt_event_cfg(dir.path(), "h.toml", HALT_SECTION);
+        let plain = halt_event_cfg(dir.path(), "p.toml", "");
+        let ev = |p: Option<u64>| {
+            let mut e = json!({"type": "event", "network": "testnet", "event_id": "e1", "h": 1000});
+            if let Some(p) = p {
+                e["stop_height"] = json!(p);
+            }
+            e
+        };
+        assert_eq!(
+            validate_event(&ev(Some(1060)), &halt, "testnet", Some(100), 10),
+            Ok(1000)
+        );
+        let e = validate_event(&ev(None), &halt, "testnet", Some(100), 10).unwrap_err();
+        assert!(e.contains("no stop_height"), "{e}");
+        assert!(
+            validate_event(&ev(Some(1000)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("must be past H")
+        );
+        assert!(
+            validate_event(&ev(Some(1030)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("only 30 blocks")
+        );
+        assert!(
+            validate_event(&ev(Some(9000)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("at most 4096")
+        );
+        let mut s = ev(Some(1060));
+        s["stop_height"] = json!("1060");
+        assert!(validate_event(&s, &halt, "testnet", Some(100), 10)
+            .unwrap_err()
+            .contains("not a block number"));
+        // A node without the section refuses an event whose producers stop at P; an event without P is unchanged.
+        assert!(
+            validate_event(&ev(Some(1060)), &plain, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("no [halt_ceremony]")
+        );
+        assert_eq!(
+            validate_event(&ev(None), &plain, "testnet", Some(100), 10),
+            Ok(1000)
+        );
+        // A locally typed P must be the signed one.
+        let typed = halt_event_cfg(
+            dir.path(),
+            "t.toml",
+            &format!("{HALT_SECTION}stop_height = 1070\n"),
+        );
+        assert!(
+            validate_event(&ev(Some(1060)), &typed, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("≠ local")
+        );
+        // The authenticated mainnet binding carries P (null without the section).
+        assert_eq!(mainnet_binding(&typed, "aa")["stop_height"], 1070);
+        assert!(mainnet_binding(&plain, "aa")["stop_height"].is_null());
+    }
+
+    #[test]
+    fn halt_derived_config_carries_the_signed_stop_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c.toml");
+        std::fs::write(&src, format!("journal_path = \"/j\"\n[ceremony]\nfreeze_height = 0\n[snapshot]\nstaged_path = \"/s\"\n[coordination]\nurl = \"https://mc\"\nnetwork = \"testnet\"\n{HALT_SECTION}")).unwrap();
+        let out = dir.path().join("d.toml");
+        derived_config(
+            &src,
+            &json!({"type": "event", "event_id": "e7", "h": 900, "stop_height": 990}),
+            None,
+            &out,
+        )
+        .unwrap();
+        let d: toml::Value = toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(d["halt_ceremony"]["stop_height"].as_integer(), Some(990));
+        assert_eq!(
+            d["halt_ceremony"]["min_stop_window_blocks"].as_integer(),
+            Some(50)
+        );
+        derived_config(
+            &out,
+            &json!({"type": "event", "event_id": "e8", "h": 901}),
+            None,
+            &out,
+        )
+        .unwrap();
+        let d: toml::Value = toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!(
+            d["halt_ceremony"].get("stop_height").is_none(),
+            "a stale P is not inherited"
+        );
+        let plain = dir.path().join("plain.toml");
+        std::fs::write(&plain, "journal_path = \"/j\"\n[ceremony]\nfreeze_height = 0\n[snapshot]\nstaged_path = \"/s\"\n[coordination]\nurl = \"https://mc\"\nnetwork = \"testnet\"\n").unwrap();
+        assert!(derived_config(
+            &plain,
+            &json!({"type": "event", "event_id": "e9", "h": 900, "stop_height": 990}),
+            None,
+            &out
+        )
+        .unwrap_err()
+        .contains("no [halt_ceremony]"));
     }
 
     /// Review: an abort was only an in-memory flag; a relay that later omitted it, or a restart,
