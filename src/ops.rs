@@ -68,6 +68,13 @@ pub trait ChainOps {
     fn set_actor_whitelist(&self, _actors: &[String]) -> Result<(), String> {
         Ok(())
     }
+    /// The halt ceremony: a contract table's rows from the SOURCE chain (`/v1/chain/get_table_rows`, `json: true`, scope =
+    /// the contract), e.g. the ceremony contract's `ceremony` singleton. Default: not supported (an error).
+    fn source_table_rows(&self, code: &str, table: &str) -> Result<Vec<Value>, String> {
+        Err(format!(
+            "get_table_rows {code}/{table} is not supported by this ChainOps"
+        ))
+    }
     /// rc.32 (F1): a summary of this node's unapplied transaction queue (`/v1/producer/get_unapplied_transactions`):
     /// evidence only. Ok(None) when not modelled.
     fn unapplied_transactions(&self) -> Result<Option<Value>, String> {
@@ -1260,6 +1267,18 @@ impl ChainOps for HttpOps {
             None,
         )?;
         Ok(Some(summarize_unapplied(&v)))
+    }
+
+    fn source_table_rows(&self, code: &str, table: &str) -> Result<Vec<Value>, String> {
+        let v = self.post(
+            &format!("{}/v1/chain/get_table_rows", self.source_rpc),
+            Some(json!({"json": true, "code": code, "scope": code, "table": table, "limit": 10})),
+            None,
+        )?;
+        v.get("rows")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .ok_or_else(|| format!("get_table_rows {code}/{table}: no rows in {v}"))
     }
 
     fn schedule_snapshot(&self, height: u64) -> Result<(), String> {

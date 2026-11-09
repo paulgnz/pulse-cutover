@@ -819,7 +819,8 @@ pub fn run_pipeline_exec<O: ChainOps>(
     })
 }
 
-fn manifest_json_path(checkpoint: &Path) -> PathBuf {
+/// `<checkpoint>.manifest.json`: the manifest xpr_import_check writes next to the checkpoint.
+pub fn manifest_json_path(checkpoint: &Path) -> PathBuf {
     PathBuf::from(format!("{}.manifest.json", checkpoint.display()))
 }
 

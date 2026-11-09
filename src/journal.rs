@@ -164,6 +164,16 @@ pub struct Recovered {
     /// ABORTED or STRANDED ceremony journals `segment_start` before its first side effect: undo bookkeeping
     /// (rollback steps, rollback_done, strand intent) belongs to one segment only.
     pub segment: u64,
+    /// Upstream backend: the checkpoint sha256 of this node's own conversion (VERIFIED `checkpoint_sha256`).
+    pub checkpoint_sha256: Option<String>,
+    /// The halt ceremony: the voter feed this journal completed (`halt_voter_fed`: checkpoint sha256 + migration
+    /// genesis written into the voter config and the voter restarted). A resumed run that finds the same values in the
+    /// voter config skips the step.
+    pub halt_voter_fed: Option<Value>,
+    /// The halt ceremony: the sha256 of the boot manifest with the halt pair, journaled (`halt_manifest_built`) after
+    /// the verify command passed and BEFORE it replaced the boot manifest; `halt_manifest_installed` then carries it as
+    /// the new `boot_manifest_sha256`.
+    pub halt_manifest_sha256: Option<String>,
 }
 
 /// r30 round 9: one entry of the pause-episode log (`Recovered::pause_events`).
@@ -889,6 +899,22 @@ impl Journal {
             }
             if let Some(v) = entry.data.get("cut_height").and_then(|v| v.as_u64()) {
                 out.cut_height = Some(v);
+            }
+            if entry.kind == "transition" && entry.state == State::Verified.as_str() {
+                if let Some(c) = entry.data.get("checkpoint_sha256").and_then(|v| v.as_str()) {
+                    out.checkpoint_sha256 = Some(c.to_string());
+                }
+            }
+            if let Some(v) = entry.data.get("halt_voter_fed").filter(|v| v.is_object()) {
+                out.halt_voter_fed = Some(v.clone());
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_manifest_built")
+                .and_then(|v| v.get("sha256"))
+                .and_then(|v| v.as_str())
+            {
+                out.halt_manifest_sha256 = Some(v.to_string());
             }
             if let Some(v) = entry.data.get("degraded_since_ms").and_then(|v| v.as_u64()) {
                 out.degraded_since_ms.get_or_insert(v);

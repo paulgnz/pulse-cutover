@@ -11234,13 +11234,14 @@ fn r30r3_every_source_mutation_goes_through_the_shadow_gate() {
     // Round-4 review (F3): scan EVERY src/*.rs (outside its #[cfg(test)] module) for EVERY mutating ChainOps call,
     // through any receiver (`self.ops.x(`, `ops.x(`, `o.x(` after a rebinding, `ChainOps::x(`). Each one must carry an
     // explicit `// ungated: <reason>` marker, or (src/drill.rs, owned by the drill's own guard) be listed exactly below.
-    let files: [(&str, &str); 24] = [
+    let files: [(&str, &str); 25] = [
         ("beacon.rs", include_str!("../src/beacon.rs")),
         ("config.rs", include_str!("../src/config.rs")),
         ("coord.rs", include_str!("../src/coord.rs")),
         ("doctor.rs", include_str!("../src/doctor.rs")),
         ("drill.rs", include_str!("../src/drill.rs")),
         ("fleet.rs", include_str!("../src/fleet.rs")),
+        ("halt.rs", include_str!("../src/halt.rs")),
         ("journal.rs", include_str!("../src/journal.rs")),
         ("keys.rs", include_str!("../src/keys.rs")),
         ("lib.rs", include_str!("../src/lib.rs")),
