@@ -1,0 +1,995 @@
+//! The halt ceremony glue (`[halt_ceremony]`, docs/HALT-CEREMONY.md), driven end to end through the REAL state machine.
+//!
+//! The world: one producer node on a chain with LIB two blocks behind the head. The producer's voter (upstream's
+//! `xpr_cutover_voter`, modelled here) pauses it once the head reaches the agreed stop height P; the rest of the network
+//! stops `overshoot` blocks later. A header capture (the `halt-capture` loop) runs on every head poll, reading block and
+//! header-state pairs that are served only while reversible. The upstream tools are shell fakes that record their
+//! arguments; the manifest commands are fakes that build and check a manifest file.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use pulse_cutover::{
+    config::{Config, ADMISSION_LOCK_SENTINEL},
+    halt,
+    journal::Journal,
+    machine::Machine,
+    ops::{ChainInfo, ChainOps, SnapshotResult},
+    state::State,
+};
+use pulsevm_snapshot::testing::{MiniSnapshot, TestAccount};
+use serde_json::{json, Value};
+
+const CHAIN_ID: [u8; 32] = [0xAB; 32];
+const H: u64 = 120;
+const P: u64 = 180;
+const LIB_LAG: u64 = 2;
+const PRODUCER_SECRET: [u8; 32] = [5u8; 32];
+
+fn mini(head: u32) -> MiniSnapshot {
+    MiniSnapshot {
+        chain_id: CHAIN_ID,
+        head_block_num: head,
+        head_slot: 1_514_764_800,
+        head_producer: "eosio".parse().unwrap(),
+        accounts: vec![TestAccount {
+            name: "cutdemo1".parse().unwrap(),
+            key: [2u8; 33],
+        }],
+    }
+}
+
+/// The stage-2 fixture block re-numbered to `h` (a packable block whose id the real packer computes).
+fn fixture_block(h: u64) -> Value {
+    let mut b: Value =
+        serde_json::from_str(include_str!("fixtures/xpr-testnet-block-408461570.json")).unwrap();
+    let prev = b["previous"].as_str().unwrap().to_string();
+    b["previous"] = json!(format!("{:08x}{}", h - 1, &prev[8..]));
+    let id = pulse_cutover::upstream::pack_signed_block(&b).unwrap().id;
+    b["id"] = json!(id);
+    b["block_num"] = json!(h);
+    b
+}
+
+fn producer_pub() -> [u8; 33] {
+    pulse_cutover::keys::public_of_private_k1(&pulse_cutover::keys::format_private_k1(
+        &PRODUCER_SECRET,
+    ))
+    .unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The checkpoint the fake import writes holds these bytes: its sha256 is this node's own checkpoint hash.
+const CHECKPOINT_BYTES: &[u8] = b"CKPT";
+
+struct World {
+    dir: PathBuf,
+    head: Cell<u64>,
+    paused: Cell<bool>,
+    /// The voter runs and pauses this producer at P (false: it never does).
+    voter_on: Cell<bool>,
+    /// Blocks the network produces after this producer's voter paused it (other producers' pause latency).
+    overshoot: Cell<u64>,
+    scheduled_h: Cell<u64>,
+    whitelist: RefCell<Vec<String>>,
+    /// (head, paused, list) at every whitelist change.
+    lock_log: RefCell<Vec<(u64, bool, Vec<String>)>>,
+    /// The agent's own pause() calls (the halt ceremony must make none).
+    agent_pauses: Cell<u32>,
+    resumes: Cell<u32>,
+    tx_at: RefCell<BTreeMap<u64, u64>>,
+    ceremony_rows: RefCell<Vec<Value>>,
+    /// The `halt-capture` loop runs alongside the agent.
+    capture_on: Cell<bool>,
+    capture_err: RefCell<Option<String>>,
+    hooks: RefCell<Vec<String>>,
+    /// Hooks that had run when the voter paused the producer.
+    hooks_at_pause: RefCell<Option<Vec<String>>>,
+    ignited: Cell<bool>,
+    target_polls: Cell<u64>,
+    now: Cell<u64>,
+}
+
+impl World {
+    fn new(dir: &Path) -> Self {
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        World {
+            dir: dir.to_path_buf(),
+            head: Cell::new(60),
+            paused: Cell::new(false),
+            voter_on: Cell::new(true),
+            overshoot: Cell::new(0),
+            scheduled_h: Cell::new(0),
+            whitelist: RefCell::new(vec![]),
+            lock_log: RefCell::new(vec![]),
+            agent_pauses: Cell::new(0),
+            resumes: Cell::new(0),
+            tx_at: RefCell::new(BTreeMap::new()),
+            ceremony_rows: RefCell::new(vec![json!({"h": H, "finalized": 1})]),
+            capture_on: Cell::new(true),
+            capture_err: RefCell::new(None),
+            hooks: RefCell::new(vec![]),
+            hooks_at_pause: RefCell::new(None),
+            ignited: Cell::new(false),
+            target_polls: Cell::new(0),
+            now: Cell::new(1_000_000),
+        }
+    }
+
+    fn block_id(&self, n: u64) -> String {
+        fixture_block(n)["id"].as_str().unwrap().to_string()
+    }
+
+    fn info(&self, head: u64) -> ChainInfo {
+        ChainInfo {
+            chain_id: hex::encode(CHAIN_ID),
+            head_block_num: head,
+            head_block_id: self.block_id(head),
+            head_block_time: "2024-01-01T00:00:00.000".into(),
+            last_irreversible_block_num: head.saturating_sub(LIB_LAG),
+        }
+    }
+
+    /// With the voter, the network stops `overshoot` blocks after P. Without it (the agent pauses the producer itself,
+    /// as without the halt ceremony), that pause stands in for every producer's.
+    fn network_stopped(&self) -> bool {
+        if self.voter_on.get() {
+            self.head.get() >= P + self.overshoot.get()
+        } else {
+            self.paused.get()
+        }
+    }
+
+    fn produce(&self) {
+        if self.network_stopped() {
+            return;
+        }
+        let b = self.head.get() + 1;
+        self.head.set(b);
+        // The scheduler writes the snapshot of H once H is irreversible.
+        let h = self.scheduled_h.get();
+        if h > 0 && b.saturating_sub(LIB_LAG) >= h {
+            let file = self
+                .dir
+                .join("snapshots")
+                .join(format!("snapshot-{}.bin", self.block_id(h)));
+            if !file.exists() {
+                std::fs::write(&file, mini(h as u32).build()).unwrap();
+            }
+        }
+        // The voter: pause at the agreed stop height.
+        if self.voter_on.get() && b >= P && !self.paused.get() {
+            self.paused.set(true);
+            *self.hooks_at_pause.borrow_mut() = Some(self.hooks.borrow().clone());
+        }
+    }
+}
+
+impl halt::PairSource for World {
+    fn head_lib(&self) -> Result<(u64, u64), String> {
+        let h = self.head.get();
+        Ok((h, h.saturating_sub(LIB_LAG)))
+    }
+    fn block(&self, n: u64) -> Result<Value, String> {
+        let mut b = json!({"id": self.block_id(n), "previous": self.block_id(n - 1), "block_num": n,
+            "transactions": [], "transaction_mroot": "0".repeat(64)});
+        if let Some(c) = self.tx_at.borrow().get(&n) {
+            b["transactions"] = json!(vec![json!({"status": "executed"}); *c as usize]);
+            b["transaction_mroot"] = json!("ab".repeat(32));
+        }
+        Ok(b)
+    }
+    fn header_state(&self, n: u64) -> Result<Value, String> {
+        if n + LIB_LAG <= self.head.get() {
+            return Err("HTTP 400: unknown_block (irreversible)".into());
+        }
+        Ok(json!({"id": self.block_id(n), "block_num": n}))
+    }
+}
+
+impl ChainOps for World {
+    fn source_info(&self) -> Result<ChainInfo, String> {
+        self.produce();
+        if self.capture_on.get() && self.capture_err.borrow().is_none() {
+            if let Err(e) = halt::capture_tick(self, &self.dir.join("capture"), H, P) {
+                *self.capture_err.borrow_mut() = Some(e);
+            }
+        }
+        Ok(self.info(self.head.get()))
+    }
+    fn source_block_id(&self, block_num: u64) -> Result<(String, String), String> {
+        Ok((self.block_id(block_num), "2024-01-01T00:00:00.000".into()))
+    }
+    fn source_block_tx_count(&self, block_num: u64) -> Result<u64, String> {
+        Ok(*self.tx_at.borrow().get(&block_num).unwrap_or(&0))
+    }
+    fn source_block(&self, block_num: u64, _rpc: Option<&str>) -> Result<Value, String> {
+        Ok(fixture_block(block_num))
+    }
+    fn source_producer(&self, producer: &str) -> Result<Option<Value>, String> {
+        Ok((producer == "bp1").then(|| {
+            json!({"owner": "bp1", "is_active": 1, "total_votes": "1.0",
+                "producer_key": pulse_cutover::keys::format_legacy_public(&producer_pub()), "url": "", "location": 0})
+        }))
+    }
+    fn source_table_rows(&self, code: &str, table: &str) -> Result<Vec<Value>, String> {
+        assert_eq!((code, table), ("cutover", "ceremony"));
+        Ok(self.ceremony_rows.borrow().clone())
+    }
+    fn producer_paused(&self) -> Result<bool, String> {
+        Ok(self.paused.get())
+    }
+    fn pause(&self) -> Result<(), String> {
+        self.agent_pauses.set(self.agent_pauses.get() + 1);
+        self.paused.set(true);
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), String> {
+        self.resumes.set(self.resumes.get() + 1);
+        self.paused.set(false);
+        Ok(())
+    }
+    fn create_snapshot(&self) -> Result<SnapshotResult, String> {
+        Err("this world only schedules snapshots".into())
+    }
+    fn schedule_snapshot(&self, height: u64) -> Result<(), String> {
+        self.scheduled_h.set(height);
+        std::fs::write(
+            self.dir.join("cut-facts.env"),
+            format!(
+                "CUT_HEIGHT={height}\nCUT_BLOCK_ID={}\nCHAIN_ID={}\n",
+                self.block_id(height),
+                hex::encode(CHAIN_ID)
+            ),
+        )
+        .unwrap();
+        Ok(())
+    }
+    fn actor_whitelist(&self) -> Result<Option<Vec<String>>, String> {
+        Ok(Some(self.whitelist.borrow().clone()))
+    }
+    fn set_actor_whitelist(&self, actors: &[String]) -> Result<(), String> {
+        *self.whitelist.borrow_mut() = actors.to_vec();
+        self.lock_log
+            .borrow_mut()
+            .push((self.head.get(), self.paused.get(), actors.to_vec()));
+        Ok(())
+    }
+    fn target_info(&self) -> Result<Option<ChainInfo>, String> {
+        if !self.ignited.get() {
+            return Ok(None);
+        }
+        let traffic = self.hooks.borrow().iter().any(|h| h == "resume-traffic");
+        let polls = self.target_polls.get() + 1;
+        self.target_polls.set(polls);
+        Ok(Some(self.info(if traffic { H + polls } else { H })))
+    }
+    fn public_info(&self, _public_url: &str) -> Result<Option<ChainInfo>, String> {
+        Ok(Some(self.info(self.head.get())))
+    }
+    fn ignite(&self) -> Result<String, String> {
+        self.hooks.borrow_mut().push("IGNITE".into());
+        self.ignited.set(true);
+        Ok("ignited".into())
+    }
+    fn run_hook(&self, cmd: &str) -> Result<String, String> {
+        self.hooks.borrow_mut().push(cmd.to_string());
+        if cmd.contains("fake-") {
+            return pulse_cutover::ops::run_shell(cmd);
+        }
+        Ok(format!("ran {cmd}"))
+    }
+    fn get_json(&self, _url: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.set(self.now.get() + 25);
+        self.now.get()
+    }
+    fn sleep_ms(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+}
+
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+const SIDECAR: &str = r#"{"version":2,"source_chain_id":"%s","source_block_id":"%s","account_metadata":[{"name":1,"recv_sequence":3,"auth_sequence":1,"code_sequence":0,"abi_sequence":0},{"name":2,"recv_sequence":2,"auth_sequence":0,"code_sequence":0,"abi_sequence":0}],"global_action_sequence":5,"input_transactions":[]}"#;
+
+/// The upstream pipeline fakes (export, import, compare, fingerprint, create-chain) and the manifest commands
+/// (scan, attach, verify). Each records its arguments next to the config.
+fn stage_tools(dir: &Path) {
+    let d = dir.display();
+    write_script(
+        &dir.join("fake-export.sh"),
+        &format!(
+            "#!/bin/sh\nset -e\nsnap=\"$1\"; out=\"$2\"\n\
+             sha() {{ if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk '{{print $1}}'; }}\n\
+             mkdir -p \"$out/work/state-history\"\n\
+             printf SHIPLOG > \"$out/work/state-history/chain_state_history.log\"\n\
+             . {d}/cut-facts.env\n\
+             printf '{SIDECAR}' \"$CHAIN_ID\" \"$CUT_BLOCK_ID\" > \"$out/work/deferred-transactions.json\"\n\
+             {{ echo \"INPUT_SNAPSHOT_SHA256=$(sha \"$snap\")\"; }} > \"$out/work/manifest.env\"\n"
+        ),
+    );
+    write_script(
+        &dir.join("fake-import.sh"),
+        &format!(
+            "#!/bin/sh\nset -e\n. {d}/cut-facts.env\necho \"$@\" > {d}/import-args.txt\n\
+             sha() {{ if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk '{{print $1}}'; }}\n\
+             [ -f \"$4\" ] || {{ echo 'sidecar (4th arg) missing' >&2; exit 2; }}\n\
+             printf CKPT > \"$3\"\n\
+             printf '{{\"version\":1,\"checkpoint_sha256\":\"%s\",\"checkpoint_revision\":%s,\"source_block_id\":\"%s\",\"source_chain_id\":\"%s\"}}' \
+               \"$(sha \"$3\")\" \"$CUT_HEIGHT\" \"$CUT_BLOCK_ID\" \"$CHAIN_ID\" > \"$3.manifest.json\"\n"
+        ),
+    );
+    write_script(
+        &dir.join("fake-compare.sh"),
+        &format!(
+            "#!/bin/sh\n[ -f \"$5\" ] || exit 2\nfor t in {}; do echo \"table $t: rows=1 sha256=aa55\"; done\n",
+            pulse_cutover::upstream::REQUIRED_COMPARE_TABLES.join(" ")
+        ),
+    );
+    write_script(
+        &dir.join("fake-fingerprint.sh"),
+        "#!/bin/sh\necho 'revision 999'\necho 'state_root feedfacecafebeef'\n",
+    );
+    write_script(
+        &dir.join("fake-create-chain.sh"),
+        &format!(
+            "#!/bin/sh\nset -e\necho run >> {d}/create-chain.calls\n\
+             grep -q source_block \"$3\"\n\
+             echo SUBNET_ID=2qFyanyVDk2LKrUsUdh3JjtYJYZGqUg9y9QAvMaWdQZZGaLiXY\n\
+             echo BLOCKCHAIN_ID=2YXVy2NWHZJphNuvWry8So8TpQodhSb7ZVJPxhwhtKS6Z6JjpV\n"
+        ),
+    );
+    // The manifest commands, in upstream's order: scan the contract votes, attach the pair and the source blocks,
+    // verify the result. Each appends its name and arguments to manifest-cmds.log.
+    write_script(
+        &dir.join("fake-scan.sh"),
+        &format!("#!/bin/sh\nset -e\necho \"scan $*\" >> {d}/manifest-cmds.log\necho '{{\"votes\":3}}' > \"$1\"\n"),
+    );
+    write_script(
+        &dir.join("fake-attach.sh"),
+        &format!(
+            "#!/bin/sh\nset -e\necho \"attach $*\" >> {d}/manifest-cmds.log\n\
+             grep -q signatures \"$4\"; [ -f \"$2\" ]; [ -f \"$5\" ]\n\
+             sed 's/}}$/,\"halt_pair\":true}}/' \"$1\" > \"$3\"\n"
+        ),
+    );
+    write_script(
+        &dir.join("fake-verify.sh"),
+        &format!(
+            "#!/bin/sh\necho \"verify $*\" >> {d}/manifest-cmds.log\n\
+             if [ -f {d}/verify-fails ]; then echo 'halt confirmation quorum not met' >&2; exit 1; fi\n\
+             grep -q halt_pair \"$1\"\n"
+        ),
+    );
+}
+
+fn config(dir: &Path, halt_extra: &str) -> Config {
+    std::fs::write(
+        dir.join("genesis-base.json"),
+        json!({"initial_timestamp": "2020-04-22T17:00:00",
+            "initial_key": pulse_cutover::keys::format_public_k1(&producer_pub()),
+            "initial_configuration": {"max_block_cpu_usage": 200000}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("chain-config-base.json"),
+        json!({"system_account": "eosio", "producer_name": "bp1",
+            "producer_key": pulse_cutover::keys::format_private_k1(&PRODUCER_SECRET)})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("voter.json"),
+        json!({"producer": "bp1", "height": H, "pause_height": P,
+            "confirmation": {"out_file": "confirmation.json"}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("confirmations")).unwrap();
+    let text = format!(
+        r#"
+journal_path = "{d}/journal.jsonl"
+poll_ms = 1
+
+[ceremony]
+rehearsal = true
+freeze_height = {H}
+freeze_strategy = "schedule_at_h"
+freeze_lead_blocks = 24
+quiescence_polls = 3
+import_backend = "upstream"
+lock_dir = "{d}/locks"
+
+[source]
+rpc_url = "http://mock"
+producer_api_url = "http://mock"
+snapshot_timeout_secs = 60
+
+[snapshot]
+staged_path = "{d}/staged.bin"
+dir = "{d}/snapshots"
+
+[target]
+metalgo_unit = "mock.service"
+rpc_url = "http://127.0.0.1:9650/ext/bc/{{blockchain_id}}/rpc"
+quorum_timeout_secs = 60
+live_sustain_secs = 1
+create_chain_cmd = "sh {d}/fake-create-chain.sh {{genesis}} {{chain_config}} {{manifest}}"
+chain_config_dir = "{d}/chain-configs"
+
+[upstream]
+work_dir = "{d}/upstream-work"
+export_cmd = "sh {d}/fake-export.sh {{snapshot}} {{export_dir}}"
+import_bin = "{d}/fake-import.sh"
+fingerprint_bin = "{d}/fake-fingerprint.sh"
+compare_bin = "{d}/fake-compare.sh"
+genesis_base = "{d}/genesis-base.json"
+chain_config_base = "{d}/chain-config-base.json"
+
+[hooks]
+on_freeze = "freeze-writes"
+post_ignite = "resume-traffic"
+on_live = "flip-gateway"
+on_abort = "reopen-writes"
+
+[halt_ceremony]
+stop_height = {P}
+min_stop_window_blocks = 20
+pause_timeout_secs = 120
+ceremony_contract = "cutover"
+capture_dir = "{d}/capture"
+voter_config = "{d}/voter.json"
+voter_restart_cmd = "restart-voter"
+confirmations_dir = "{d}/confirmations"
+committee_size = 4
+confirmations_timeout_secs = 30
+manifest_cmds = [
+  "sh {d}/fake-scan.sh {{fragment}}",
+  "sh {d}/fake-attach.sh {{checkpoint_manifest}} {{block_h}} {{manifest_out}} {{confirmation}} {{fragment}} {{post_pairs}}",
+  "sh {d}/fake-verify.sh {{manifest_out}} {{checkpoint}} {{genesis}}",
+]
+{halt_extra}
+"#,
+        d = dir.display(),
+    );
+    let path = dir.join("ceremony.toml");
+    std::fs::write(&path, text).unwrap();
+    Config::load(&path).unwrap()
+}
+
+/// One producer's single-signature confirmation of this ceremony (what its voter writes to `out_file`).
+fn confirmation(w: &World, producer: &str) -> Value {
+    json!({"version": 2, "declaration_digest": "d".repeat(64), "halt_height": H, "pause_height": P,
+        "pause_block_id": w.block_id(P), "halt_block_id": w.block_id(H),
+        "checkpoint_sha256": sha256_hex(CHECKPOINT_BYTES), "new_chain_id": "e".repeat(64),
+        "platform_chain_id": "f".repeat(64),
+        "signatures": [{"producer": producer, "key": format!("PUB_K1_{producer}"), "signature": format!("SIG_K1_{producer}")}]})
+}
+
+fn drop_confirmations(w: &World, producers: &[&str]) {
+    for p in producers {
+        std::fs::write(
+            w.dir.join("confirmations").join(format!("{p}.json")),
+            confirmation(w, p).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+fn run(cfg: &Config, w: &World) -> Result<State, String> {
+    let (journal, recovered) = Journal::open(&cfg.journal_path).unwrap();
+    let mut m = Machine::new(cfg, w, journal, recovered);
+    m.run()
+}
+
+fn entries(cfg: &Config) -> Vec<Value> {
+    std::fs::read_to_string(&cfg.journal_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn transition(cfg: &Config, state: &str) -> Option<Value> {
+    entries(cfg)
+        .into_iter()
+        .find(|v| v["kind"] == "transition" && v["state"] == state)
+}
+
+fn error_message(cfg: &Config) -> String {
+    entries(cfg)
+        .into_iter()
+        .filter(|v| v["kind"] == "error")
+        .map(|v| v["data"]["message"].as_str().unwrap_or("").to_string())
+        .next_back()
+        .unwrap_or_default()
+}
+
+/// The HALTED transition's (reason, detail): a halt is one durable record.
+fn halt_reason(cfg: &Config) -> (String, Value) {
+    let t = transition(cfg, "HALTED").expect("HALTED");
+    (
+        t["data"]["reason"].as_str().unwrap_or("").to_string(),
+        t["data"]["detail"].clone(),
+    )
+}
+
+fn sentinel() -> Vec<String> {
+    vec![ADMISSION_LOCK_SENTINEL.to_string()]
+}
+
+#[test]
+fn halt_goes_live_on_the_voters_pause_without_ever_pausing_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    assert!(
+        w.capture_err.borrow().is_none(),
+        "{:?}",
+        w.capture_err.borrow()
+    );
+
+    // No self-pause: the producer was paused by its voter, and the agent adopted that pause.
+    assert_eq!(
+        w.agent_pauses.get(),
+        0,
+        "the agent must never pause the producer itself"
+    );
+    assert_eq!(w.resumes.get(), 0);
+    let e = entries(&cfg);
+    assert!(e
+        .iter()
+        .any(|v| v["data"]["side_effect"] == "source_pause" && v["data"]["adopted"] == true));
+    assert!(!e
+        .iter()
+        .any(|v| v["data"]["side_effect"] == "source_pause" && v["data"]["adopted"] != true));
+
+    // The lock was set once, at H - lead, and was still in place when the voter paused the producer.
+    let log = w.lock_log.borrow().clone();
+    assert_eq!(log[0].2, sentinel());
+    assert!(
+        log[0].0 >= H - 24 && log[0].0 < H,
+        "locked at the freeze: {log:?}"
+    );
+    assert!(!log[0].1, "locked before any pause");
+    assert!(
+        log.iter().all(|(_, _, l)| *l == sentinel()),
+        "never lifted: {log:?}"
+    );
+    let at_pause = w.hooks_at_pause.borrow().clone().unwrap();
+    assert!(at_pause.contains(&"freeze-writes".to_string()));
+    assert!(!at_pause.contains(&"reopen-writes".to_string()));
+
+    // The cut is exactly H; the audit covered H+1 up to the paused head, at or past P.
+    let snap = transition(&cfg, "SNAPSHOTTED").unwrap();
+    assert_eq!(snap["data"]["cut_height"], H);
+    assert!(snap["data"]["head_at_pause"].as_u64().unwrap() >= P);
+    assert_eq!(snap["data"]["halt_stop_height"], P);
+    assert_eq!(snap["data"]["burnoff_transactions"], 0);
+
+    // The import read the cut snapshot.
+    let args = std::fs::read_to_string(dir.path().join("import-args.txt")).unwrap();
+    let snap_file = format!("snapshot-{}.bin", w.block_id(H));
+    assert!(
+        args.contains("--leap-snapshot") && args.trim_end().ends_with(&snap_file),
+        "{args}"
+    );
+
+    // The chain config pins this node's own checkpoint.
+    let own = sha256_hex(CHECKPOINT_BYTES);
+    let cc: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            dir.path()
+                .join(format!("upstream-work/chain-config-{H}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cc["migration_local_checkpoint_sha256"], json!(own));
+
+    // The voter was fed this node's own checkpoint and genesis, and restarted once.
+    let voter: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("voter.json")).unwrap())
+            .unwrap();
+    assert_eq!(voter["confirmation"]["checkpoint_sha256"], json!(own));
+    assert_eq!(
+        voter["confirmation"]["migration_genesis"],
+        json!(dir
+            .path()
+            .join(format!("upstream-work/migration-genesis-{H}.json"))
+            .display()
+            .to_string())
+    );
+    assert_eq!(
+        voter["confirmation"]["out_file"], "confirmation.json",
+        "other fields kept"
+    );
+    assert_eq!(
+        w.hooks
+            .borrow()
+            .iter()
+            .filter(|h| *h == "restart-voter")
+            .count(),
+        1
+    );
+
+    // The manifest commands ran in order, after chain creation and before ignition, with the whole window.
+    let cmds = std::fs::read_to_string(dir.path().join("manifest-cmds.log")).unwrap();
+    let names: Vec<&str> = cmds.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(names, ["scan", "attach", "verify"]);
+    let attach = cmds.lines().nth(1).unwrap();
+    assert_eq!(attach.matches("--post-block").count() as u64, P - H);
+    assert!(
+        attach.contains(&format!("block-{}.json", H + 1))
+            && attach.contains(&format!("block-{P}.state.json"))
+    );
+    let hooks = w.hooks.borrow().clone();
+    let pos = |pred: &dyn Fn(&String) -> bool| hooks.iter().position(pred).unwrap();
+    assert!(pos(&|h| h.contains("fake-create-chain")) < pos(&|h| h.contains("fake-scan")));
+    assert!(pos(&|h| h.contains("fake-verify")) < pos(&|h| h == "IGNITE"));
+
+    // The boot manifest is the halt manifest, and the journal pins its sha256.
+    let manifest = dir
+        .path()
+        .join(format!("upstream-work/boot-{H}.manifest.json"));
+    let text = std::fs::read(&manifest).unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("halt_pair"));
+    let rec = pulse_cutover::journal::Journal::replay(&cfg.journal_path).unwrap();
+    assert_eq!(
+        rec.boot_manifest_sha256.as_deref(),
+        Some(sha256_hex(&text).as_str())
+    );
+    assert_eq!(
+        rec.halt_manifest_sha256.as_deref(),
+        Some(sha256_hex(&text).as_str())
+    );
+    let merged: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            dir.path()
+                .join(format!("upstream-work/halt-confirmation-{H}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(merged["signatures"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn halt_holds_the_lock_and_aborts_cleanly_when_the_voter_never_pauses() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "").clone();
+    let mut cfg = cfg;
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 5;
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    assert_eq!(run(&cfg, &w), Ok(State::Aborted));
+    assert!(
+        error_message(&cfg).contains("not paused at the agreed stop height P"),
+        "{}",
+        error_message(&cfg)
+    );
+    assert_eq!(w.agent_pauses.get(), 0);
+    // The lock was held all the way past P, then lifted with the edge freeze into a producing chain.
+    let log = w.lock_log.borrow().clone();
+    let (lift_head, lift_paused, lift) = log.last().unwrap().clone();
+    assert_eq!(
+        lift,
+        Vec::<String>::new(),
+        "the original (empty) whitelist is restored"
+    );
+    assert!(lift_head > P && !lift_paused, "{log:?}");
+    assert!(log[..log.len() - 1]
+        .iter()
+        .all(|(_, _, l)| *l == sentinel()));
+    assert!(w.hooks.borrow().contains(&"reopen-writes".to_string()));
+    assert!(transition(&cfg, "SNAPSHOTTED").is_none());
+    assert!(
+        pulse_cutover::journal::Journal::replay(&cfg.journal_path)
+            .unwrap()
+            .aborted_rollback_complete
+    );
+}
+
+#[test]
+fn halt_audit_catches_a_transaction_between_p_and_the_paused_head() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    // The network stops 4 blocks after this producer's voter paused it; one of those blocks carries a transaction.
+    w.overshoot.set(4);
+    w.tx_at.borrow_mut().insert(P + 2, 1);
+    w.capture_on.set(false);
+    let r = run(&cfg, &w);
+    assert!(matches!(&r, Err(e) if e.starts_with("STRANDED")), "{r:?}");
+    let err = entries(&cfg)
+        .into_iter()
+        .find(|v| v["kind"] == "error")
+        .unwrap();
+    assert!(err["data"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("transactions landed after the cut"));
+    assert_eq!(err["data"]["detail"]["blocks"][0]["block"], P + 2);
+    assert!(transition(&cfg, "SNAPSHOTTED").is_none());
+    assert_eq!(w.agent_pauses.get(), 0);
+    assert_eq!(
+        w.resumes.get(),
+        0,
+        "the voter's pause is never resumed by the agent"
+    );
+    assert_eq!(
+        *w.whitelist.borrow(),
+        sentinel(),
+        "a paused producer keeps the lock"
+    );
+}
+
+#[test]
+fn halt_refuses_to_freeze_before_the_declaration_is_finalized() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    *w.ceremony_rows.borrow_mut() = vec![json!({"h": H, "finalized": 0})];
+    assert_eq!(run(&cfg, &w), Ok(State::Aborted));
+    assert!(error_message(&cfg).contains("declaration is not finalized"));
+    assert!(transition(&cfg, "FROZEN").is_none());
+    assert!(w.lock_log.borrow().is_empty(), "nothing locked");
+    assert!(!w.hooks.borrow().contains(&"freeze-writes".to_string()));
+}
+
+#[test]
+fn halt_manifest_verify_failure_stops_before_ignition() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    std::fs::write(dir.path().join("verify-fails"), "").unwrap();
+    let r = run(&cfg, &w);
+    assert!(matches!(&r, Err(e) if e.contains("HALTED")), "{r:?}");
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(
+        reason.contains("manifest command 3 of 3 failed"),
+        "{reason}"
+    );
+    assert!(
+        detail["error"].as_str().unwrap().contains("quorum not met"),
+        "{detail}"
+    );
+    assert!(
+        !w.hooks.borrow().contains(&"IGNITE".to_string()),
+        "never ignited"
+    );
+    assert!(!std::fs::read_to_string(&cfg.journal_path)
+        .unwrap()
+        .contains("ignite_started"));
+    // The boot manifest was not replaced by the unverified one.
+    let manifest = std::fs::read_to_string(
+        dir.path()
+            .join(format!("upstream-work/boot-{H}.manifest.json")),
+    )
+    .unwrap();
+    assert!(!manifest.contains("halt_pair"));
+}
+
+#[test]
+fn halt_resume_after_a_confirmation_timeout_neither_refeeds_the_voter_nor_rebuilds_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    // A coordinator-supplied checkpoint already sits in the voter config: the agent replaces it with its own.
+    std::fs::write(
+        dir.path().join("voter.json"),
+        json!({"producer": "bp1", "confirmation": {"checkpoint_sha256": "9".repeat(64), "coordinator_url": "http://coord"}})
+            .to_string(),
+    )
+    .unwrap();
+    // Two of four confirmations: no quorum (2 x 3 = 6 is not > 8) before the timeout.
+    drop_confirmations(&w, &["bp1", "bp2"]);
+    let r = run(&cfg, &w);
+    assert!(matches!(&r, Err(e) if e.contains("HALTED")), "{r:?}");
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(reason.contains("no quorum of confirmations"), "{reason}");
+    assert_eq!(detail["confirmations"]["signed"], 2);
+    assert_eq!(detail["confirmations"]["needed"], 3);
+    let voter: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("voter.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        voter["confirmation"]["checkpoint_sha256"],
+        json!(sha256_hex(CHECKPOINT_BYTES))
+    );
+    assert_eq!(
+        voter["confirmation"]["coordinator_url"], "http://coord",
+        "other fields kept"
+    );
+    assert_eq!(
+        w.hooks
+            .borrow()
+            .iter()
+            .filter(|h| *h == "restart-voter")
+            .count(),
+        1
+    );
+
+    // The third confirmation arrives; an operator clears the seal (what `unhalt` journals) and re-runs.
+    drop_confirmations(&w, &["bp3"]);
+    {
+        let (mut j, _) = Journal::open(&cfg.journal_path).unwrap();
+        j.evidence(
+            State::Halted,
+            json!({"unhalted_by": "test", "returning_to": "VERIFIED"}),
+        )
+        .unwrap();
+        j.transition(State::Verified, json!({"unhalted": true}))
+            .unwrap();
+    }
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    assert_eq!(
+        w.hooks
+            .borrow()
+            .iter()
+            .filter(|h| *h == "restart-voter")
+            .count(),
+        1,
+        "the journaled voter feed is not repeated"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("create-chain.calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "the chain is created once"
+    );
+}
+
+#[test]
+fn halt_merge_refuses_a_duplicate_confirmation_file() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    std::fs::write(
+        dir.path().join("confirmations/bp1-again.json"),
+        confirmation(&w, "bp1").to_string(),
+    )
+    .unwrap();
+    let r = run(&cfg, &w);
+    assert!(matches!(&r, Err(e) if e.contains("HALTED")), "{r:?}");
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(reason.contains("confirmations are not usable"), "{reason}");
+    assert!(
+        detail["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate confirmation"),
+        "{detail}"
+    );
+    assert!(!w.hooks.borrow().contains(&"IGNITE".to_string()));
+}
+
+#[test]
+fn halt_config_validation_and_production_problems() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    let load = |t: String| {
+        let p = dir.path().join("variant.toml");
+        std::fs::write(&p, t).unwrap();
+        Config::load(&p)
+    };
+    // P within the window, past H.
+    assert!(
+        load(text.replace(&format!("stop_height = {P}"), "stop_height = 130"))
+            .unwrap_err()
+            .contains("only 10 blocks")
+    );
+    assert!(
+        load(text.replace(&format!("stop_height = {P}"), &format!("stop_height = {H}")))
+            .unwrap_err()
+            .contains("must be past H")
+    );
+    // Producer, schedule_at_h, upstream only.
+    assert!(load(text.replace(
+        "freeze_strategy = \"schedule_at_h\"",
+        "freeze_strategy = \"pause_at_h\""
+    ))
+    .unwrap_err()
+    .contains("schedule_at_h"));
+    assert!(load(text.replace("voter_config = ", "# voter_config = "))
+        .unwrap_err()
+        .contains("voter_restart_cmd needs"));
+    // `run` refuses an unknown P.
+    let no_p = load(text.replace(&format!("stop_height = {P}"), "")).unwrap();
+    assert!(no_p
+        .ensure_h_known()
+        .unwrap_err()
+        .contains("stop_height is 0"));
+    assert!(cfg.ensure_h_known().is_ok());
+    // A real cut needs the contract check, the voter feed and the manifest commands.
+    let mut real = cfg.clone();
+    real.ceremony.rehearsal = false;
+    {
+        let hc = real.halt_ceremony.as_mut().unwrap();
+        hc.ceremony_contract = None;
+        hc.voter_config = None;
+        hc.manifest_cmds.clear();
+    }
+    let probs = real.production_problems().join("\n");
+    for k in ["ceremony_contract", "voter_config", "manifest_cmds"] {
+        assert!(probs.contains(&format!("halt_ceremony.{k}")), "{probs}");
+    }
+    assert!(!cfg
+        .production_problems()
+        .iter()
+        .any(|p| p.contains("halt_ceremony")));
+}
+
+#[test]
+fn halt_off_leaves_the_import_vector_and_chain_config_unchanged() {
+    // The same world and tools without [halt_ceremony]: the agent pauses the producer itself, the import gets no
+    // --leap-snapshot, and the chain config has no local checkpoint pin.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    let plain = text[..text.find("[halt_ceremony]").unwrap()].to_string();
+    std::fs::write(dir.path().join("plain.toml"), plain).unwrap();
+    let plain = Config::load(&dir.path().join("plain.toml")).unwrap();
+    assert!(plain.halt_ceremony.is_none() && cfg.halt_ceremony.is_some());
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    assert_eq!(
+        run(&plain, &w),
+        Ok(State::Live),
+        "{}",
+        error_message(&plain)
+    );
+    assert_eq!(
+        w.agent_pauses.get(),
+        1,
+        "without the halt ceremony the agent pauses the producer"
+    );
+    let args = std::fs::read_to_string(dir.path().join("import-args.txt")).unwrap();
+    assert!(!args.contains("--leap-snapshot"), "{args}");
+    assert_eq!(
+        args.split_whitespace().count(),
+        4,
+        "log, arena, checkpoint, sidecar: {args}"
+    );
+    let cc = std::fs::read_to_string(
+        dir.path()
+            .join(format!("upstream-work/chain-config-{H}.json")),
+    )
+    .unwrap();
+    assert!(!cc.contains("migration_local_checkpoint_sha256"));
+    assert!(!dir.path().join("manifest-cmds.log").exists());
+}
