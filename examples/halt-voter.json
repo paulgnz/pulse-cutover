@@ -1,0 +1,38 @@
+{
+  "_comment": "Rehearsal config for the upstream halt ceremony's voter (xpr_cutover_voter), for use with pulse-cutover's [halt_ceremony] (docs/HALT-CEREMONY.md). Every field name is the voter's own. Install as /etc/xpr-cutover-voter/config.json, owned by the voter's user (the agent rewrites it in place and keeps owner, group and mode). There is deliberately NO coordinator_url: with it set the voter posts its confirmation to the coordinator and never writes confirmation.out_file, which is what the file drop collects.",
+
+  "nodeos_url": "http://127.0.0.1:8888",
+  "_host_header": "Leap validates the Host header against its listening address: 127.0.0.1:8888 for a node on localhost, 0.0.0.0:8888 for a port-mapped container.",
+  "host_header": "127.0.0.1:8888",
+  "contract": "cutover",
+  "producer": "bpa",
+  "source_chain_id": "<64 hex: the source chain id>",
+  "height": 0,
+  "pause_height": 0,
+  "_height": "height = H and pause_height = P from the signed event; schedule_version = the frozen schedule's version (the event's schedule_version).",
+  "schedule_version": 0,
+
+  "_roster_file": "The frozen active schedule, the same file on every host: a JSON array of {producer, key, weight}, weight the string \"1\" (examples/halt-roster.json).",
+  "roster_file": "/etc/xpr-cutover-voter/roster.json",
+
+  "_vote_key_file": "This producer's BLOCK-SIGNING private key (the key of this producer in the roster, the one nodeos signs blocks with). Whoever reads it can sign blocks and confirmations as this producer: protect it exactly like the nodeos signature provider. One line, owned by the voter's user, mode 0600 (the voter refuses group- or world-readable key files). Never in the config itself, never logged.",
+  "vote_key_file": "/etc/xpr-cutover-voter/vote.key",
+  "_payer": "The account that pays for and authorizes the on-chain vote transaction, and its private key (same file rules as the vote key). Prefer an account used for nothing else.",
+  "payer_account": "bpa",
+  "payer_key_file": "/etc/xpr-cutover-voter/payer.key",
+
+  "poll_secs": 5,
+  "dry_run": false,
+  "enabled": true,
+
+  "confirmation": {
+    "_comment": "out_file must be inside the unit's state directory (examples/halt-voter.service: /var/lib/xpr-cutover-voter). checkpoint_sha256, migration_genesis and platform_chain_id are written by the agent from this node's own conversion and chain creation: leave them out. The voter writes out_file atomically (a temporary name, then a rename).",
+    "out_file": "/var/lib/xpr-cutover-voter/confirmation.json"
+  },
+
+  "stop_producer": {
+    "_comment": "The voter pauses its own producer once the head reaches P (after the declaration finalized) and keeps re-asserting the pause. producer_api_url is THIS node's producer API, never a shared endpoint.",
+    "at_pause": true,
+    "producer_api_url": "http://127.0.0.1:8888"
+  }
+}

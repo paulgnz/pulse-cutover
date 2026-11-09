@@ -1,0 +1,6 @@
+[
+  {"producer": "bpa", "key": "PUB_K1_<bpa's block-signing public key>", "weight": "1"},
+  {"producer": "bpb", "key": "PUB_K1_<bpb's block-signing public key>", "weight": "1"},
+  {"producer": "bpc", "key": "PUB_K1_<bpc's block-signing public key>", "weight": "1"},
+  {"producer": "bpd", "key": "PUB_K1_<bpd's block-signing public key>", "weight": "1"}
+]

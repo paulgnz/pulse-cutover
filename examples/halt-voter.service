@@ -1,0 +1,39 @@
+# Rehearsal unit for the upstream halt ceremony's voter (xpr_cutover_voter) next to pulse-cutover's [halt_ceremony]
+# (docs/HALT-CEREMONY.md). Install as /etc/systemd/system/xpr-cutover-voter.service; then in the ceremony config:
+#   voter_config       = "/etc/xpr-cutover-voter/config.json"
+#   voter_restart_cmd  = "systemctl restart xpr-cutover-voter"
+#   voter_check_cmd    = "/usr/local/bin/halt-voter-check.sh {voter_config}"   (see docs/HALT-CEREMONY.md)
+#   voter_stop_cmd     = "systemctl stop xpr-cutover-voter"
+#   voter_stopped_cmd  = "! systemctl is-active --quiet xpr-cutover-voter"
+#
+# Paths:
+# - config, roster and key files in /etc/xpr-cutover-voter, owned by the voter user (keys 0600);
+# - confirmation.out_file in the state directory below (/var/lib/xpr-cutover-voter);
+# - the migration genesis the agent writes lives in [upstream] work_dir: that directory and its parents must be
+#   traversable (o+x) and the genesis readable by this user, and it must not be under /home (ProtectHome).
+[Unit]
+Description=Halt ceremony voter (signs the declaration and the confirmation with the block-signing key)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cutover-voter
+Group=cutover-voter
+ExecStart=/usr/local/bin/xpr_cutover_voter --config /etc/xpr-cutover-voter/config.json
+StateDirectory=xpr-cutover-voter
+StateDirectoryMode=0750
+UMask=0077
+# Not restarted automatically: a crashed voter is looked at before it signs again. The agent restarts it after each
+# config write (voter_restart_cmd) and checks it (voter_check_cmd).
+Restart=no
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/xpr-cutover-voter
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
