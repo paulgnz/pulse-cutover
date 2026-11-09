@@ -308,3 +308,43 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # The identity proof (docs/DESIGN-shadow.md §3) also needs: target.rpc_url a metalgo /ext/ URL (the network is proven
 # on that metalgo), source.rpc_url == source.producer_api_url's node, [coordination]/[beacon] networks named "shadow*",
 # producer mode coordinated (signed event, roster, quorum >= 2), and outbound HTTPS to public XPR mainnet APIs.
+
+# -----------------------------------------------------------------------------
+# [halt_ceremony] — OPT-IN: cooperate with the upstream halt ceremony (PulseVM PR #129;
+# docs/HALT-CEREMONY.md). Producer mode + freeze_strategy = "schedule_at_h" + import_backend =
+# "upstream" only. Unset (the default): nothing below applies and the ceremony is unchanged.
+# With it the agent never pauses the producer itself: the producer's voter pauses it at the
+# agreed stop height P; the agent keeps the admission lock and edge freeze from H - lead until
+# that pause, converts with --leap-snapshot, pins its own checkpoint in the chain config, feeds
+# its voter, and builds the boot manifest with the halt pair before ignition.
+# -----------------------------------------------------------------------------
+# [halt_ceremony]
+# stop_height = 0                                # the agreed stop height P (written by `await` from the SIGNED event's
+                                                 # stop_height: coord.mjs event --stop-height P). 0 = not known yet
+                                                 # (an await base config); `run` refuses 0
+# min_stop_window_blocks = 12                    # P - H must be at least this (and at most 4096). Set it from the measured
+                                                 # finality lag: P - H >= 2 x (head - LIB) + 12 (default 12)
+# pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
+                                                 # the head still, or the ceremony aborts (default 1800)
+# ceremony_contract = "cutover"                  # the ceremony contract account: right before the freeze its `ceremony`
+                                                 # row must show the declaration for H FINALIZED, or the freeze is refused
+                                                 # (the lock would refuse the remaining votes). Unset = no check
+                                                 # (a production-profile problem)
+# capture_dir = "/var/lib/pulse-cutover/halt-capture"   # REQUIRED. where `pulse-cutover halt-capture` writes
+                                                 # block-<n>.json + block-<n>.state.json for H..P
+# voter_config = "/etc/xpr-cutover-voter/config.json"   # the voter's JSON config: after VERIFIED the agent writes its
+                                                 # OWN checkpoint sha256 and migration genesis path into
+                                                 # confirmation.checkpoint_sha256 / confirmation.migration_genesis
+                                                 # (unset = by hand; a production-profile problem)
+# voter_restart_cmd = "systemctl restart xpr-cutover-voter"   # restarts the voter after that write (needs voter_config)
+# confirmations_dir = "/var/lib/pulse-cutover/halt-confirmations"   # REQUIRED. file drop: the producers' single-signature
+                                                 # confirmation files (or one merged file). No network coordinator source
+# committee_size = 21                            # the frozen active schedule's size; quorum = strictly more than 2/3
+                                                 # (15 of 21) (default 21)
+# confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
+# manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
+                                                 # before ignition (empty = a production-profile problem)
+#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from <H-K> --to <H-1> --singleton-block <H-1> --out {fragment}",
+#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration /etc/pulse-cutover/declaration.json --confirmation {confirmation} --contract-ceremony {fragment} --schedule-version <v> --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
+#   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {blockchain_id} --deferred-sidecar {sidecar}",
+# ]                                              # placeholders: docs/HALT-CEREMONY.md

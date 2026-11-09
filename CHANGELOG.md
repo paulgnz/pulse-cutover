@@ -3,6 +3,37 @@
 Release notes per tag. Earlier releases are described in their tag messages and in
 [docs/EVIDENCE.md](docs/EVIDENCE.md).
 
+## Unreleased
+
+**Halt ceremony mode** (`[halt_ceremony]`, opt-in, off by default; docs/HALT-CEREMONY.md). Cooperation with the
+upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. With it (producer mode,
+`schedule_at_h`, upstream backend):
+
+- The agreed stop height P travels in the signed event (`coord.mjs event --stop-height P`, `stop_height`), next to H.
+  `await` checks P > H and P − H within `min_stop_window_blocks` and 4,096, refuses an event without P on a
+  `[halt_ceremony]` node and an event with P on a node without one, writes P into the derived config and binds it into
+  the authenticated mainnet event record. ARM re-checks P against the journal's H.
+- Right before the freeze the ceremony contract's declaration for H must be finalized (`ceremony_contract`): the
+  admission lock refuses every transaction, the remaining declaration votes included, so the freeze is refused
+  (nothing frozen) instead.
+- The agent no longer pauses the producer: after the H snapshot lands it keeps the admission lock and the edge freeze
+  and waits, bounded by `pause_timeout_secs`, until the head is at or past P, the producer reports paused (its voter
+  paused it) and the head is still; that pause is adopted, never resumed by the agent. The emptiness audit covers H+1
+  up to the actual paused head. On timeout a producing source is reopened (lock lifted, `on_abort`); a source the
+  voter holds paused strands.
+- The upstream import gets `--leap-snapshot <the H snapshot>`; without the mode its argument vector is unchanged.
+- The chain config carries `migration_local_checkpoint_sha256` = this node's own checkpoint sha256.
+- After VERIFIED the agent writes its own checkpoint sha256 and migration genesis path into the voter's config
+  (`voter_config`) and runs `voter_restart_cmd`, journaled, skipped when already done; never from a coordinator.
+- After chain creation and before ignition: the capture of H..P must be complete, a quorum of file-drop confirmations
+  (`confirmations_dir`, `committee_size`) must confirm this node's ceremony, and `manifest_cmds` run in order; any
+  failure halts before ignition. The result is journaled, then replaces the boot manifest, and its sha256 becomes the
+  journaled `boot_manifest_sha256`.
+- New commands: `pulse-cutover halt-capture` (blocks and header states H..P while still reversible; resumable;
+  `--check`) and `pulse-cutover halt-confirmations` (merge, refuse duplicates, count against the quorum).
+- Not implemented: a network coordinator source for confirmations, feeding the platform id to the voter, `join` in
+  this mode. Not run against live nodes or the real upstream tools yet.
+
 ## v0.5.0-rc.33 (2026-10-21)
 
 From the rc.32 fleet review and the 7-box gate runs g1–g5.

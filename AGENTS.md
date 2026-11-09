@@ -160,6 +160,7 @@ Always, LIVE or ABORTED:
 | `docs/DESIGN.md` | the design as of rc.28: review findings R1–R12, state machine, config format, failure/rollback table, v2 sketch |
 | `docs/EVIDENCE.md` | every recorded rehearsal run, what it proves and does not, findings R13–R23 |
 | `docs/DESIGN-authority-boundary.md` | fleet-wide commit-or-abort design (not implemented) |
+| `src/halt.rs` | opt-in halt ceremony glue (`[halt_ceremony]`): stop height, declaration check, voter feed, header capture, confirmation merge ([docs/HALT-CEREMONY.md](docs/HALT-CEREMONY.md)) |
 | `src/beacon.rs` + `control/` | `pulse-cutover beacon` (readiness + evidence reporter) and Cutover Mission Control (multi-network status board) |
 
 ## Command surface + contracts
