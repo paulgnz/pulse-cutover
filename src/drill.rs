@@ -1717,6 +1717,7 @@ fn drive<O: ChainOps>(
         h,
         &id_h,
         &chain_id,
+        false,
         |v| blobs.push(v),
         |_| cancel.exists(),
     );

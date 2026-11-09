@@ -562,11 +562,13 @@ impl UpstreamVerified {
 /// `side_effect: source_pause` intent opens the next one BEFORE the RPC, and a confirming read journals its
 /// `source_pause_ack`. The pause events are returned in `events` for the machine to replay into memory afterwards.
 /// The admission lock is re-applied. Journal records are capped by `records` (the pause bookkeeping never is).
+/// `repause = false` (the halt ceremony: the voter owns the pause): only the admission lock is re-asserted.
 #[allow(clippy::too_many_arguments)]
 fn reassert_seal<O: ChainOps>(
     ops: &O,
     journal: &mut crate::journal::Journal,
     stage: State,
+    repause: bool,
     lock_on: bool,
     acks_tracked: bool,
     episode: &mut usize,
@@ -575,7 +577,7 @@ fn reassert_seal<O: ChainOps>(
 ) {
     use crate::config::ADMISSION_LOCK_SENTINEL as S;
     use crate::journal::PauseEvent;
-    if matches!(ops.producer_paused(), Ok(false)) {
+    if repause && matches!(ops.producer_paused(), Ok(false)) {
         let _ = journal.evidence(stage, json!({"own_pause_released_externally": true, "episode": *episode,
             "note": "the producer is producing although this ceremony's pause was open (a nodeos restart clears the runtime pause)"}));
         events.push(PauseEvent::Resume);
@@ -5373,7 +5375,17 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             && !self.joining
             && self.paused_by_us
             && !self.is_shadow_journal();
-        let lock_on = reassert && self.cfg.ceremony.admission_lock && self.admission_lock.is_some();
+        // The halt ceremony: the pause is the voter's (adopted, never re-paused by this agent), but the admission lock is
+        // this ceremony's own and is re-asserted the same way.
+        let halt_on = self.cfg.halt_ceremony.is_some();
+        let halt_lock = halt_on
+            && stage == State::Snapshotted
+            && !self.joining
+            && self.pause_adopted
+            && !self.is_shadow_journal();
+        let lock_on = (reassert || halt_lock)
+            && self.cfg.ceremony.admission_lock
+            && self.admission_lock.is_some();
         let tick_ms = self.cfg.poll_ms.max(250);
         let mut last_seal = 0u64;
         let mut seal_records = 0u32;
@@ -5396,18 +5408,21 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 cut_height,
                 &cut_block_id,
                 &chain_id,
+                halt_on,
                 |evidence| {
                     let _ = journal.borrow_mut().evidence(stage, evidence);
                 },
                 // A signed abort is honoured between steps and while each tool runs (it kills
                 // the tool), not only at the fleet gate after VERIFIED.
                 |force| {
-                    if reassert && ops.now_ms().saturating_sub(last_seal) >= tick_ms {
+                    if (reassert || halt_lock) && ops.now_ms().saturating_sub(last_seal) >= tick_ms
+                    {
                         last_seal = ops.now_ms();
                         reassert_seal(
                             ops,
                             &mut journal.borrow_mut(),
                             stage,
+                            reassert,
                             lock_on,
                             acks_tracked,
                             &mut seal_episode,
@@ -5541,6 +5556,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 cut_height,
                 &cut_block_id,
                 &chain_id,
+                self.cfg.halt_ceremony.is_some(),
             ) {
                 Ok(a) => {
                     boot = json!({
