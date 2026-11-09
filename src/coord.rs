@@ -215,6 +215,27 @@ pub fn validate_event(
                     hc.stop_height
                 ));
             }
+            // The declaration the producers vote on (it binds the roster and the contract account) and the schedule
+            // version it names: the declaration check before the freeze and the confirmations are held to them.
+            let digest = ev["declaration_digest"]
+                .as_str()
+                .and_then(crate::halt::hex64)
+                .ok_or("event has no declaration_digest (64 hex): a [halt_ceremony] node needs the declaration the \
+                        producers vote on (coord.mjs event --declaration-digest)")?;
+            if hc
+                .declaration_digest
+                .as_deref()
+                .is_some_and(|d| !d.eq_ignore_ascii_case(&digest))
+            {
+                return Err("event declaration_digest differs from local halt_ceremony.declaration_digest".into());
+            }
+            let version = ev["schedule_version"].as_u64().ok_or(
+                "event has no schedule_version: a [halt_ceremony] node needs the frozen schedule's version \
+                 (coord.mjs event --schedule-version)",
+            )?;
+            if hc.schedule_version.is_some_and(|v| v != version) {
+                return Err("event schedule_version differs from local halt_ceremony.schedule_version".into());
+            }
         }
         (None, Some(_)) => {
             return Err("event has no stop_height: a [halt_ceremony] node needs the agreed stop height P in the \
@@ -226,7 +247,16 @@ pub fn validate_event(
                         section"
                 .into())
         }
-        (None, None) => {}
+        (None, None) => {
+            if ["declaration_digest", "schedule_version"]
+                .iter()
+                .any(|k| !ev[*k].is_null())
+            {
+                return Err("event carries halt ceremony fields (declaration_digest / schedule_version) without a \
+                            stop_height"
+                    .into());
+            }
+        }
     }
     // rc.33: the all-producers gate. Malformed, unhashed, uncovered or newer than this agent: refused. A real
     // (non-rehearsal) producer ceremony needs one.
@@ -337,6 +367,8 @@ pub fn mainnet_binding(cfg: &Config, chain_id: &str) -> Value {
         "producer_gate_sha256": co.and_then(|c| c.producer_gate.as_ref().map(|g| g.sha256.to_lowercase())),
         // The halt ceremony's agreed stop height P (null without [halt_ceremony]).
         "stop_height": cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height),
+        "declaration_digest": cfg.halt_ceremony.as_ref().and_then(|hc| hc.declaration_digest.as_ref().map(|d| d.to_lowercase())),
+        "schedule_version": cfg.halt_ceremony.as_ref().and_then(|hc| hc.schedule_version),
     })
 }
 
@@ -366,7 +398,7 @@ pub fn mainnet_binding_problem(
         Some(b) => {
             let now = mainnet_binding(cfg, chain);
             let fields = ["event_id", "event_hash", "network", "chain_id", "h", "roster_sha256", "quorum", "early_abort",
-                "producer_gate_sha256", "target_chain_id", "stop_height"];
+                "producer_gate_sha256", "target_chain_id", "stop_height", "declaration_digest", "schedule_version"];
             // A binding journaled before rc.31 has no early_abort: it was off.
             let off = json!(false);
             let get = |v: &Value, f: &str| -> Value {
@@ -604,6 +636,20 @@ pub fn mainnet_event_problems(
             signed_p.map(|p| p.to_string()).as_deref().unwrap_or("none"),
             cfg_p.map(|p| p.to_string()).as_deref().unwrap_or("none")
         ));
+    }
+    let signed_d = ev["declaration_digest"].as_str().map(str::to_lowercase);
+    let cfg_d = cfg
+        .halt_ceremony
+        .as_ref()
+        .and_then(|hc| hc.declaration_digest.as_ref().map(|d| d.to_lowercase()));
+    if signed_d != cfg_d
+        || ev["schedule_version"].as_u64()
+            != cfg
+                .halt_ceremony
+                .as_ref()
+                .and_then(|hc| hc.schedule_version)
+    {
+        out.push("the signed event's declaration_digest / schedule_version are not the config's halt_ceremony values".into());
     }
     // rc.33: the config's producer gate is the signed one.
     let signed_gate = ev["producer_gate"]["sha256"]
@@ -881,8 +927,21 @@ pub fn derived_config(
             .and_then(|v| v.as_table_mut())
             .ok_or("the event pins a stop_height but the config has no [halt_ceremony]")?;
         hc.insert("stop_height".into(), toml::Value::Integer(p as i64));
+        match ev["declaration_digest"].as_str() {
+            Some(d) => hc.insert(
+                "declaration_digest".into(),
+                toml::Value::String(d.to_lowercase()),
+            ),
+            None => hc.remove("declaration_digest"),
+        };
+        match ev["schedule_version"].as_u64() {
+            Some(v) => hc.insert("schedule_version".into(), toml::Value::Integer(v as i64)),
+            None => hc.remove("schedule_version"),
+        };
     } else if let Some(hc) = doc.get_mut("halt_ceremony").and_then(|v| v.as_table_mut()) {
-        hc.remove("stop_height");
+        for k in ["stop_height", "declaration_digest", "schedule_version"] {
+            hc.remove(k);
+        }
     }
     let co = doc["coordination"]
         .as_table_mut()
@@ -1479,6 +1538,8 @@ mod tests {
             let mut e = json!({"type": "event", "network": "testnet", "event_id": "e1", "h": 1000});
             if let Some(p) = p {
                 e["stop_height"] = json!(p);
+                e["declaration_digest"] = json!("DD".repeat(32));
+                e["schedule_version"] = json!(7);
             }
             e
         };
@@ -1508,6 +1569,35 @@ mod tests {
         assert!(validate_event(&s, &halt, "testnet", Some(100), 10)
             .unwrap_err()
             .contains("not a block number"));
+        // The declaration digest and schedule version travel with P, and must match a locally typed value.
+        for (k, v, want) in [
+            ("declaration_digest", Value::Null, "no declaration_digest"),
+            ("declaration_digest", json!("xyz"), "no declaration_digest"),
+            ("schedule_version", Value::Null, "no schedule_version"),
+        ] {
+            let mut e = ev(Some(1060));
+            e[k] = v;
+            let err = validate_event(&e, &halt, "testnet", Some(100), 10).unwrap_err();
+            assert!(err.contains(want), "{k}: {err}");
+        }
+        let pinned = halt_event_cfg(
+            dir.path(),
+            "d.toml",
+            &format!(
+                "{HALT_SECTION}declaration_digest = \"{}\"\nschedule_version = 8\n",
+                "ee".repeat(32)
+            ),
+        );
+        assert!(
+            validate_event(&ev(Some(1060)), &pinned, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("declaration_digest differs")
+        );
+        let mut stray = ev(None);
+        stray["declaration_digest"] = json!("dd".repeat(32));
+        assert!(validate_event(&stray, &plain, "testnet", Some(100), 10)
+            .unwrap_err()
+            .contains("without a stop_height"));
         // A node without the section refuses an event whose producers stop at P; an event without P is unchanged.
         assert!(
             validate_event(&ev(Some(1060)), &plain, "testnet", Some(100), 10)
@@ -1542,12 +1632,18 @@ mod tests {
         let out = dir.path().join("d.toml");
         derived_config(
             &src,
-            &json!({"type": "event", "event_id": "e7", "h": 900, "stop_height": 990}),
+            &json!({"type": "event", "event_id": "e7", "h": 900, "stop_height": 990,
+                "declaration_digest": "DD".repeat(32), "schedule_version": 7}),
             None,
             &out,
         )
         .unwrap();
         let d: toml::Value = toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(
+            d["halt_ceremony"]["declaration_digest"].as_str(),
+            Some("dd".repeat(32).as_str())
+        );
+        assert_eq!(d["halt_ceremony"]["schedule_version"].as_integer(), Some(7));
         assert_eq!(d["halt_ceremony"]["stop_height"].as_integer(), Some(990));
         assert_eq!(
             d["halt_ceremony"]["min_stop_window_blocks"].as_integer(),

@@ -17,6 +17,9 @@
 //     --stop-height P               the upstream halt ceremony's agreed stop height (P > H; P - H within 1..=4096 here,
 //                                   each agent also applies its own min_stop_window_blocks); required by, and only
 //                                   accepted by, agents with a [halt_ceremony] section (docs/HALT-CEREMONY.md)
+//     --declaration-digest <hex>    with --stop-height: the declaration digest the producers vote on (the voter's
+//                                   locally recomputed digest; docs/HALT-CEREMONY.md shows how to obtain it)
+//     --schedule-version N          with --stop-height: the frozen schedule's version the declaration names
 //   Without them an event carries no roster, and the agent's fleet gate falls back to the legacy
 //   "quorum of whoever reports" (or no gate at all), which is not fleet agreement.
 import { createHash } from 'node:crypto';
@@ -69,6 +72,10 @@ export function eventPayload(a, now = Date.now(), { schedule } = {}) {
     if (!/^[1-9]\d{0,11}$/.test(String(a['stop-height']))) throw new Error('--stop-height must be a positive block number');
     const w = Number(a['stop-height']) - Number(a.h);
     if (w < 1 || w > 4096) throw new Error(`--stop-height ${a['stop-height']} must be 1..4096 blocks past --h ${a.h}`);
+    if (!HEX64.test(a['declaration-digest'] || '')) throw new Error('--stop-height needs --declaration-digest <64 hex> (the declaration the producers vote on)');
+    if (!/^\d{1,9}$/.test(String(a['schedule-version'] ?? ''))) throw new Error('--stop-height needs --schedule-version N (the frozen schedule version)');
+  } else if (a['declaration-digest'] !== undefined || a['schedule-version'] !== undefined) {
+    throw new Error('--declaration-digest and --schedule-version belong to the halt ceremony: they need --stop-height');
   }
   let gate = null;
   if (a['producer-gate'] === 'yes') {
@@ -93,7 +100,8 @@ export function eventPayload(a, now = Date.now(), { schedule } = {}) {
     // rc.31: the fleet-wide early-abort setting (off unless the coordinator signs it on).
     ...(a['early-abort'] === 'yes' ? { early_abort: true } : {}),
     ...(a['target-chain-id'] ? { target_chain_id: a['target-chain-id'].toLowerCase() } : {}),
-    ...(a['stop-height'] !== undefined ? { stop_height: Number(a['stop-height']) } : {}),
+    ...(a['stop-height'] !== undefined ? { stop_height: Number(a['stop-height']),
+      declaration_digest: a['declaration-digest'].toLowerCase(), schedule_version: Number(a['schedule-version']) } : {}),
     // rc.33: the all-producers gate (src/producer_gate.rs).
     ...(gate ? { producer_gate: gate } : {}),
     issued_at_ms: now,
