@@ -59,6 +59,11 @@ case "$CMD" in
     pulse-cutover rollback --config "$CONFIG" --wait "${PULSE_CUTOVER_ABORT_WAIT:-30}" "$@"
     RC=$?
     set -e
+    if grep -qE '^\[halt_ceremony\]' "$CONFIG"; then
+      # The halt ceremony (docs/HALT-CEREMONY.md): a voter left running pauses its producer at P with no ceremony.
+      echo "  HALT CEREMONY: make sure the voter is stopped on THIS host and on EVERY other producer host"
+      echo "  (systemctl stop <voter unit>; check with systemctl is-active). The rollback ran voter_stop_cmd when it got that far."
+    fi
     case "$RC" in
       0)
         if [ "$(tomlget mode)" = "api" ]; then
@@ -74,6 +79,10 @@ case "$CMD" in
           echo "     re-pauses the producer, and at P it pauses it into reopened writes."
           echo "  2. Then: ./cutover.sh abort --force-stranded --i-understand"
           echo "     (resumes the producer, restores its whitelist and reopens writes; journaled)."
+          echo "  After chain creation (HALTED, 'ignition may have started'), and only after a fleet-wide decision:"
+          echo "     ./cutover.sh abort --force-after-ignite --force-stranded --i-understand"
+          echo "     (fences this box's target first, then as above)."
+          echo "  To continue a HALTED round instead: stop the lock-holding agent first, then pulse-cutover unhalt --i-understand."
           echo "journal: $(tomlget journal_path)"
           exit "$RC"
         fi

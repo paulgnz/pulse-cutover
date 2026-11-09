@@ -53,6 +53,16 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   producer paused, reconciles every captured block, and accepts the base config; quiescence defaults to one schedule
   round; `join` is refused; examples for the voter config, roster, unit and check script; `cutover.sh abort` prints
   the halt-mode steps.
+- From a third review: a stop request during a manifest command cancels it and lands before ignition with the lock
+  held (a stop point now precedes ignition); every rollback that proceeds stops the voter first; every command and
+  wait after the freeze goes through one seal-keeping path; journals armed before the binding are refused with a halt
+  config unless `--adopt-halt-binding`; after the second voter feed the agent waits for the voter's signed
+  `out_file` (the pinned upstream voter cannot verify a pause on Leap 5.0.3 and never signs: documented as a known
+  upstream blocker, not worked around); `declaration_window_blocks` (K) and `confirmation_lag_blocks` (J) and new
+  placeholders make the example templates edit-free, and unknown or unfilled placeholders are refused; the check
+  script is timezone-independent and checks genesis readability and the known defect; `cutover.sh abort` names both
+  force flags after chain creation; docs: a provisioning checklist, the `init` procedure, coordination setup and
+  untested starting values.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 

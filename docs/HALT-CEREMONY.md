@@ -4,6 +4,23 @@
 `7a8be9e`. Nothing in this mode has run against live nodes yet: see [what is not implemented or not
 tested](#not-yet-implemented-or-not-tested).*
 
+## Known upstream blockers
+
+**The pinned upstream voter cannot confirm a pause on Leap 5.0.3.** It checks `/v1/producer/paused` for a JSON object
+`{"paused": true}`, but Leap 5.0.3 answers with the bare boolean `true`. The voter then logs, on every poll and
+forever:
+
+    [cutover-voter <time>] producer pause failed, retrying: producer pause unverified: true
+
+and never signs its confirmation, while the process stays alive (so "the unit is running" says nothing). This is an
+upstream defect and has been reported there; this repo does not work around it. What this agent does about it: after
+the second voter feed it waits up to `voter_check_timeout_secs` for the voter's `confirmation.out_file` to hold a
+confirmation of this node's platform id and checkpoint, and HALTS (lock held) with a message naming this defect if it
+does not appear; `examples/halt-voter-check.sh --phase platform` fails when that log line appears. Until upstream
+fixes it, no voter on Leap 5.0.3 can sign, and no halt ceremony can complete.
+
+## The mode
+
 Without `[halt_ceremony]` the agent behaves exactly as before (and every existing test is unchanged). With it,
 the agent cooperates with the upstream halt ceremony instead of running its own pause:
 
@@ -118,7 +135,7 @@ rehearsal where one host runs `create_chain_cmd`, the others' `create_chain_cmd`
 | `voter_config` | unset | the voter's JSON config; the agent writes `confirmation.checkpoint_sha256`, `confirmation.migration_genesis` and `confirmation.platform_chain_id`, keeping the file's owner, group and mode (unset: by hand; a production-profile problem) |
 | `voter_restart_cmd` | unset | restarts the voter after each write (needs `voter_config`; required by the production profile) |
 | `voter_manual_restart` | false | without `voter_restart_cmd`: the operator restarts the voter; the agent waits for `voter_check_cmd` (which is then required) |
-| `voter_check_cmd` | unset | exits 0 once the voter runs with the values just written; polled after every restart until `voter_check_timeout_secs`. A failure stops the ceremony: STRANDED for the first feed, HALTED for the second. Required by the production profile. Example: `examples/halt-voter-check.sh` |
+| `voter_check_cmd` | unset | exits 0 once the voter runs with the values just written; polled after every restart until `voter_check_timeout_secs`. Placeholders `{voter_config}`, `{checkpoint_sha256}`, `{migration_genesis}`, `{platform_chain_id}`, `{phase}` (`checkpoint`, then `platform`). A failure stops the ceremony: STRANDED for the first feed, HALTED for the second. After the second feed the agent also waits for the voter's `out_file` (running is not signing). Required by the production profile. Example: `examples/halt-voter-check.sh` (it also checks that the voter's user can read the genesis, and the known-defect log line) |
 | `voter_check_timeout_secs` | 120 | |
 | `voter_stop_cmd` | unset | stops the voter; run first on every abort (required by the production profile) |
 | `voter_stopped_cmd` | unset | optional: exits 0 only when the voter is stopped (run after `voter_stop_cmd`, result journaled) |
@@ -126,6 +143,8 @@ rehearsal where one host runs `create_chain_cmd`, the others' `create_chain_cmd`
 | `committee_size` | 21 | the size of the frozen schedule the declaration names; quorum = signed × 3 > size × 2; must equal the schedule in H's header state |
 | `confirmations_timeout_secs` | 1800 | after chain creation: how long to wait for a quorum before halting. For a first run allow an hour or more: collection and redistribution are by hand |
 | `successor_id_cmd` | required | prints the successor chain id from this node's genesis: `xpr_halt_ceremony chain-id --genesis {genesis}` (last 64-hex line) |
+| `declaration_window_blocks` | unset | K: declaration votes may land this many blocks before H; at least H minus the block of `init`. Required when a manifest command uses `{max_declaration_lag}` or `{decl_from}`; must be below H |
+| `confirmation_lag_blocks` | unset | J: at least P − H (checked at load). Required when a manifest command uses `{max_confirmation_lag}` |
 | `manifest_cmds` | `[]` | the manifest commands, in order (empty: a production-profile problem) |
 
 `committee_size` must be the size of the declared (frozen) schedule, not the number of hosts. Quorums: 1 → 1, 2 → 2,
@@ -146,6 +165,9 @@ confirmations (its default quiescence is then 24 s); a single-producer rehearsal
 | `{fragment}` | `<work_dir>/halt-fragment-<H>.json` (the contract-vote scan's output) |
 | `{sidecar}` | the export's `deferred-transactions.json` |
 | `{h}`, `{p}`, `{source_rpc}`, `{contract}`, `{capture_dir}` | H, P, `source.rpc_url`, `ceremony_contract`, `capture_dir` |
+| `{declaration}` | `<work_dir>/halt-declaration-<H>.json` (the scan's `--declare-out`, the attach tool's `--declaration`) |
+| `{decl_from}`, `{decl_to}`, `{singleton_block}` | H − K, H − 1, H − 1 (the vote scan's window and the block the singleton is read at) |
+| `{max_declaration_lag}`, `{max_confirmation_lag}`, `{schedule_version}` | K, J, and the signed event's schedule version |
 | `{blockchain_id}`, `{platform_chain_id}` | the Metal blockchain id `create_chain_cmd` printed, and the same id as 64 hex |
 
 The upstream order (its rehearsal harness): `xpr_scan_contract_votes` (the on-chain declaration votes into a
@@ -153,7 +175,9 @@ fragment, and with `--declare-out` the declaration file), `xpr_attach_source_blo
 <out> --declaration … --confirmation … --max-declaration-lag K --max-confirmation-lag J --contract-ceremony
 <fragment> --schedule-version <v> --halt-state <H state> --post-block … --post-state … --deferred-sidecar …`, then
 `xpr_verify_manifest <out> <checkpoint> --genesis <genesis> --platform-chain-id <id> --deferred-sidecar …`.
-`examples/ceremony.toml` has a template set.
+`examples/ceremony.toml` has a template set in which every value comes from the event and the config: nothing to edit
+per host or per round. A placeholder the agent does not know is refused at load, and a command that would still carry
+an unfilled placeholder is refused before it runs.
 
 The lags: **K** bounds how many blocks before H a declaration vote may land; for the contract vehicle the verifier
 checks every scanned vote's height against it (`verify_migration_contract_evidence`), so K must be at least H minus
@@ -194,8 +218,12 @@ The result is journaled (`halt_manifest_built`, sha256) before it is installed o
 check accepts. A resumed run whose boot manifest already is that file does not rebuild it.
 
 Cross-checking the digest: `pulse-cutover halt-confirmations --config … --print-digests` prints the digest this agent
-computes for each file; on any host, `xpr_cutover_voter --config … --print-digest` (once P is observed) prints the
-voter's own confirmation digest (`"role": "confirmation"`, `"digest"`). They must be equal.
+computes for each file. The voter logs the digest it signed when it writes its confirmation:
+`journalctl -u xpr-cutover-voter | grep ' confirmation '` shows `confirmation <digest> height <H> declaration <digest>
+new-chain <id> written to <out_file>`; the two digests must be equal for that producer's file. (The voter's
+`--print-digest` cannot be used for this: once the declaration is finalized it refuses and prints nothing.) What stays
+uncross-checked on a rehearsal without a signing voter (see the known blocker): the digest against upstream code at
+run time; it is checked against an independently computed vector in the tests only.
 
 ### The confirmation drop convention
 
@@ -224,29 +252,66 @@ ceremony in progress, `<journal dir>/ceremony-<event id>.toml`, written when the
 (which runs after ARM) can name the base config: `setsid pulse-cutover halt-capture --config
 /etc/pulse-cutover/ceremony.toml >/var/log/halt-capture.log 2>&1 &`.
 
+## Before provisioning anything
+
+- [ ] Upstream tools, the PulseVM VM plugin and the node build all from **one** upstream commit (the PR #129 head; no
+      release carries the halt ceremony). Upstream's README lists the toolchain: stable Rust with 2024-edition support,
+      LLVM 22 development libraries (`llvm-22-dev`, `libpolly-22-dev`, `LLVM_SYS_221_PREFIX`), `protoc`, CMake,
+      `pkg-config`, zlib, OpenSSL and zstd; `scripts/setup-ubuntu-ec2.sh` in the upstream repo prepares an Ubuntu host.
+      Pin every binary's sha256 and install the same ones on every host.
+- [ ] This agent built from this branch (`cargo build --locked --release`) on every host.
+- [ ] A source chain with one producer per host, each with its **own** K1 block-signing key, active in the schedule.
+- [ ] A `create_chain_cmd` that creates the chain on one host and makes every other host print the same
+      `BLOCKCHAIN_ID=`.
+- [ ] The ceremony contract deployed, and who runs `init`.
+- [ ] Mission control (the relay in `control/`) reachable by every host, and the coordinator's ed25519 key.
+- [ ] How confirmation files get from every host to every other host (one collector, temporary name then rename).
+- [ ] A **single-host, one-producer dry run end to end first** (`committee_size = 1`, quorum 1), then the multi-host
+      rehearsal.
+
 ## Prerequisites for a rehearsal
 
-- **Builds.** No release carries the halt ceremony. Build the upstream tools and the target PulseVM plugin from the
-  same upstream commit (the PR #129 head): `cargo build --locked --release -p pulsevm_core --example xpr_cutover_voter
-  --example xpr_scan_contract_votes --example xpr_attach_source_block --example xpr_halt_ceremony` and `cargo build
-  --locked --release -p pulsevm_database --example xpr_import_check --example xpr_verify_manifest`, plus the plugin as
-  that commit's build docs say. Install the same binaries on every host and pin their sha256s.
-- **Ceremony contract.** Deploy upstream `contracts/cutover` (its `cutover.wasm` and `cutover.abi`) to a fresh account
-  on the source chain, with RAM on that account for the singleton and one row per member. Its `init` takes no
-  authority upstream today: anyone can call it, and while no vote has landed a later `init` replaces the freeze. The
-  event's declaration digest is what protects the agents and voters from a foreign `init` (they refuse a row with
-  another digest), but a hostile `init` can still disrupt a round. Once one vote has landed, `init` is locked for the
-  7-day vote window, so a retried round needs a fresh contract account, which changes the digest: a new event and a
-  new `await` on every host.
+- **Builds** (from the upstream commit above): `cargo build --locked --release -p pulsevm_core --example
+  xpr_cutover_voter --example xpr_scan_contract_votes --example xpr_attach_source_block --example xpr_halt_ceremony
+  --example make_probe_tx` and `cargo build --locked --release -p pulsevm_database --example xpr_import_check --example
+  xpr_verify_manifest`, plus the plugin and node as upstream's README says.
+- **Ceremony contract.** Create a fresh account and deploy upstream `contracts/cutover` (`cutover.wasm`,
+  `cutover.abi`), with RAM on that account for the singleton and one row per member. Its `init` takes no authority
+  upstream today: anyone can call it, and while no vote has landed a later `init` replaces the freeze. The event's
+  declaration digest is what protects the agents and voters from a foreign `init` (they refuse a row with another
+  digest), but a hostile `init` can still disrupt a round. Once one vote has landed, `init` is locked for the 7-day vote
+  window, so a retried round needs a fresh contract account, which changes the digest: a new event and a new `await`
+  on every host.
+- **Pushing `init`.** `init(uint32 h, checksum256 source_chain_id, uint32 schedule_version, vector<{name producer,
+  public_key key}> schedule)`, with the schedule exactly as `get_producer_schedule` shows it active (names in schedule
+  order, each producer's one K1 key). With Leap's `cleos` (it packs the arguments with the contract's ABI):
+  `cleos -u <source api> push action <contract> init '[<H>, "<source chain id>", <version>, [{"producer": "bpa",
+  "key": "PUB_K1_…"}, …]]' -p <any account>@active`. Upstream's own test (`contracts/cutover/test-voter.sh`) instead
+  builds the raw action with its `make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <expiration> <contract>
+  init <auth account> <hex data>` helper, the data packed as H (u32 little endian), the 32 chain-id bytes, the version
+  (u32 little endian), the member count (varuint32), then per member the name (u64 little endian), the key type 0 and
+  the 33-byte compressed key; it sends the result to `/v1/chain/send_transaction`. Either way, read the row back
+  (`get_table_rows` on the contract's `ceremony` table) and check H, the chain id, the version and the digest.
 - **A multi-key active schedule** on a small source chain: one producer account per host, each with its own K1
   block-signing key; install the schedule with `eosio.bios::setprods` (or the system contract's election), configure
   each host's nodeos with `producer-name` and `signature-provider` for its own key, and wait until
   `get_producer_schedule` shows that schedule active with nothing pending or proposed and a stable version. That
   version is the event's `schedule_version`; the roster file lists exactly those producers and keys.
-- **Voter install** on every host: `examples/halt-voter.json`, `examples/halt-roster.json`, `examples/halt-voter.service`
-  and `examples/halt-voter-check.sh`. The voter JSON has no `coordinator_url` (with it the voter posts and never writes
-  `out_file`). The vote key file is the block-signing key: protect it like the nodeos signature provider. The genesis
-  the agent writes must be readable by the voter's user (not under `/home`).
+- **Voter install** on every host: create the user and directory (`useradd --system --home-dir /nonexistent --shell
+  /usr/sbin/nologin cutover-voter`; `install -d -o cutover-voter -g cutover-voter -m 0750 /etc/xpr-cutover-voter`),
+  install `examples/halt-voter.json` (as `/etc/xpr-cutover-voter/config.json`, owned by that user),
+  `examples/halt-roster.json`, the two key files (mode 0600, owned by that user), `examples/halt-voter.service` and
+  `examples/halt-voter-check.sh`. Run `--preflight` as that user (`sudo -u cutover-voter xpr_cutover_voter --config …
+  --preflight`) so it reads exactly what the service reads. The voter JSON has no `coordinator_url` (with it the voter
+  posts and never writes `out_file`). The vote key file is the block-signing key: protect it like the nodeos signature
+  provider. The agent's `[upstream] work_dir` must not be under `/root` or `/home` (the unit's `ProtectHome` hides
+  both): the voter reads the migration genesis written there.
+- **Coordination.** The base ceremony config needs `[coordination]` with `url` (mission control), `network` (its id in
+  `control/networks.json`), `coordinator_keys` (the coordinator's ed25519 public key, from `node control/coord.mjs keygen
+  --out coordinator.pem`), and usually `[beacon]` (each host's report, with a token) so the fleet gate counts it. Run the
+  relay as `control/README.md` says (`NETWORKS=… TOKENS=… COORD_FILE=… PORT=8787 node control/server.js` behind TLS).
+  `min_lead_blocks` defaults to 120: an event whose H is fewer blocks ahead of the head is refused. With `auto_arm =
+  false` (the default) each host must also `touch <journal dir>/confirm-<event id>` before the signed ARM starts it.
 - **Non-creating hosts** need the created chain's id: their `create_chain_cmd` must print the same `BLOCKCHAIN_ID=`
   (e.g. read it from the creating host's journal, `target_blockchain_id`, or from the P-Chain by the genesis hash).
 - **Do not restart nodeos between the two voter restarts** (VERIFIED to chain creation) without watching it: a
@@ -256,55 +321,95 @@ ceremony in progress, `<journal dir>/ceremony-<event id>.toml`, written when the
   the chain with its migration config, and ignition starts it only after the manifest step, so the target never boots
   without the manifest on this path. A validator that tracks the subnet and starts the chain on its own before that
   is refused by the upstream restore gate (no halt pair yet); that refusal is expected, not an incident.
+- **Host time.** `examples/halt-voter-check.sh` reads the unit's start time in UTC, so it does not depend on the host's
+  timezone.
+
+## Recommended starting values (4 producers, 0.5 s blocks) — UNTESTED
+
+A starting point, each value within `src/config.rs` validation and the voter's own checks; none has been run.
+
+| Setting | Value | Why |
+|---|---|---|
+| finality lag | measure first | head − LIB from `get_info`, several samples, on the live rehearsal chain |
+| P − H | 180 | must be ≥ 2 × measured lag + 12, or the snapshot of H never finalizes; the voter refuses a shorter window before H and exits (the example unit does not restart it) |
+| `min_stop_window_blocks` | 132 | the bound for a lag of 60; raise it if the measured lag is larger |
+| `freeze_lead_blocks` and the event's `--lead` | 24 and 24 | must be equal (`await` refuses otherwise) |
+| `init` | ≥ 3600 blocks before H | time for the voters to vote and the declaration to finalize before H − 24 |
+| `declaration_window_blocks` (K) | ≈ 4000 | ≥ H minus the block of `init` |
+| `confirmation_lag_blocks` (J) | ≥ 180 | ≥ P − H |
+| `quiescence_min_ms` | 24000 (the default for 4) | one schedule round: 4 × 12 × 500 ms |
+| `pause_timeout_secs` | 1800 | |
+| `confirmations_timeout_secs` | 3600 | collection is by hand |
+| `committee_size` | 4 | quorum 3 |
+
+## Safe stop and the seal
+
+From the freeze on, every wait and every command the agent runs keeps the seal: each wait tick re-asserts the
+admission lock (and, after the voter's pause, re-locks a producer found unpaused and leaves it to the voter), and every
+command (voter restart, check and stop, the successor id, chain creation, each manifest command) runs through one path
+that re-asserts the lock while it runs and once right after. A SIGTERM:
+
+- during a manifest command, the successor id or the voter check: that command is killed (its output is rebuilt on the
+  next run), the lock is re-asserted, and the agent exits at that point (exit 6);
+- during chain creation or the voter's restart: the command finishes, and the stop lands at the next stop point;
+- always before ignition: a stop requested at any point before it lands before `ignite_started`.
+
+The stop lands with the lock held, but **nothing re-asserts it after the exit**: a nodeos restart then drops it. The
+exit message says so. The next `run` re-asserts it first.
 
 ## A small multi-host rehearsal with the file drop, step by step
 
 Example: four producer hosts `bpa`..`bpd` on a test chain whose schedule is those four producers (so
-`committee_size = 4`, quorum 3, default quiescence 24 s), one coordinator, one collector host for the confirmations
+`committee_size = 4`, quorum 3), one coordinator running mission control, one collector host for the confirmations
 (any of them). Budget at least 30 minutes for a first run, from `init` to the declaration finalizing, plus the
-conversion and the manual collection.
+conversion and the manual collection. Start with the single-host dry run.
 
 Before the event, on every producer host:
 
 1. Install the prerequisites above. Run `pulse-cutover doctor`.
-2. Measure the finality lag (head − LIB from `get_info`, several samples) and agree P − H ≥ 2 × lag + 12 with the
-   other operators; set `min_stop_window_blocks` to that bound.
+2. Measure the finality lag and agree P − H with the other operators; set `min_stop_window_blocks`.
 3. Configure the voter from `examples/halt-voter.json` (`height` = H, `pause_height` = P, `schedule_version`, the
    roster file, the key files, `stop_producer.at_pause = true`, `producer_api_url`, `out_file`). Do not start it yet.
-4. Add `[halt_ceremony]` to the base ceremony config: `ceremony_contract`, `capture_dir`, `voter_config`,
+4. Write the base ceremony config (`/etc/pulse-cutover/ceremony.toml`): `[ceremony]` with `rehearsal = true`,
+   `freeze_height = 0`, `freeze_strategy = "schedule_at_h"`, `import_backend = "upstream"`, `freeze_lead_blocks = 24`;
+   `[coordination]` and `[beacon]` as above; `[halt_ceremony]` with `ceremony_contract`, `capture_dir`, `voter_config`,
    `voter_restart_cmd`, `voter_check_cmd`, `voter_stop_cmd`, `voter_stopped_cmd`, `confirmations_dir`,
-   `committee_size = 4`, `successor_id_cmd`, `manifest_cmds` (adapt the example: K, J, the scan window, the schedule
-   version), `min_stop_window_blocks`, and `confirmations_timeout_secs = 3600` for a first run. Leave `stop_height`,
-   `declaration_digest` and `schedule_version` to `await`.
-5. Make `on_freeze` also start the capture, detached, from the base config:
+   `committee_size = 4`, `successor_id_cmd`, `declaration_window_blocks`, `confirmation_lag_blocks`,
+   `min_stop_window_blocks`, `confirmations_timeout_secs = 3600` and the example `manifest_cmds` unchanged. Leave
+   `stop_height`, `declaration_digest` and `schedule_version` to `await`.
+5. Make `on_freeze` also start the capture, detached, naming the base config (it finds the derived one):
    `setsid pulse-cutover halt-capture --config /etc/pulse-cutover/ceremony.toml >/var/log/halt-capture.log 2>&1 &`.
-6. Make sure every host's `create_chain_cmd` yields the same `BLOCKCHAIN_ID` (one host creates; the others look it up).
+6. Make sure every host's `create_chain_cmd` yields the same `BLOCKCHAIN_ID`.
 
 The event, in this order, all of it before H − `freeze_lead_blocks`:
 
-7. Chain ops runs `init` on the ceremony contract (it fixes H, the schedule and the version).
-8. Every host runs the voter's `--preflight` with the event's values. Before `init`, and until the row exists, it
-   prints `PREFLIGHT WAIT` lines: they are not failures. It must end with GO and print the declaration digest.
+7. Chain ops pushes `init` (above), at least 3600 blocks before H.
+8. Every host runs the voter's `--preflight` as the voter user. Until the row exists it prints `PREFLIGHT WAIT` lines:
+   they are not failures. It must end with GO and print the declaration digest.
 9. The coordinator takes the declaration digest (the preflight line; it must equal the contract row's
-   `declaration_digest`), then signs: `coord.mjs event … --h H --stop-height P --declaration-digest <digest>
-   --schedule-version <v> --roster bpa,bpb,bpc,bpd --quorum 3 …`.
+   `declaration_digest`) and signs: `node control/coord.mjs event --url <mission control> --net <network> --key
+   coordinator.pem --chain-id <source chain id> --h <H> --lead 24 --cpu-scale none --roster bpa,bpb,bpc,bpd --quorum 3
+   --stop-height <P> --declaration-digest <digest> --schedule-version <v> --rehearsal yes` (add `--producer-gate yes
+   --source-rpc <nodeos>` for a non-rehearsal producer event; `--target-chain-id` when the new id is pinned).
 10. Every host: `pulse-cutover await --config /etc/pulse-cutover/ceremony.toml`; it accepts the event.
 11. Every host starts its voter right away (`systemctl start xpr-cutover-voter`); it votes.
-12. Arm only once the contract row shows `finalized` (`get_table_rows` on the contract's `ceremony` table): `coord.mjs
-    arm …`. Each `await` writes `<journal dir>/ceremony-<event id>.toml` and runs the ceremony from it; at H − lead the
-    agent checks the declaration and freezes, and `on_freeze` starts the capture.
+12. Arm only once the contract row shows `finalized` (`get_table_rows` on the `ceremony` table): every host creates
+    `<journal dir>/confirm-<event id>` (when `auto_arm = false`), then the coordinator runs `node control/coord.mjs arm
+    --url … --net … --key coordinator.pem --event-id <id> --event-file <id>.event.json`. Each `await` writes
+    `<journal dir>/ceremony-<event id>.toml` and runs the ceremony from it; at H − 24 the agent checks the declaration
+    and freezes, and `on_freeze` starts the capture.
 
 From the freeze on, nothing on a producer host is done by hand except steps 14–15:
 
 13. Watch `pulse-cutover status --config <journal dir>/ceremony-<event id>.toml` on each host: FROZEN → SNAPSHOTTED
     (after the voter's pause at P and one schedule round of stillness) → VERIFIED. `halt-capture` exits 0 once P is
     stable with the producer paused; `halt-capture --config … --check` shows the capture is complete.
-14. After chain creation each agent writes its own platform id into its voter and restarts it; each voter writes its
-    confirmation to `out_file`. Each operator copies that file to the collector as `<producer>.json` (temporary name,
-    then rename).
+14. After chain creation each agent writes its own platform id into its voter, restarts it and waits for its
+    confirmation in `out_file` (see the known blocker). Each operator copies that file to the collector as
+    `<producer>.json` (temporary name, then rename).
 15. The collector checks the set (`pulse-cutover halt-confirmations --config <derived config> --print-digests`: count,
-    ignored files, skipped checks, digests) and copies every file into every producer host's `confirmations_dir`
-    (temporary name, then rename).
+    ignored files, skipped checks, digests; compare each digest with that producer's voter log line) and copies every
+    file into every producer host's `confirmations_dir` (temporary name, then rename).
 16. Each agent sees the quorum, runs the manifest commands, installs the manifest and ignites; LIVE as usual.
 
 If it stops: see the abort path; the dead round's H is never reused, and a round where any vote landed needs a fresh
@@ -312,21 +417,28 @@ contract account.
 
 ## Abort path
 
-**On every abort, stop the voters first.** The agent runs `voter_stop_cmd` before anything else on any abort it
-takes; on every other host, and whenever the agent is not running, stop the voter by hand. A voter left running
-pauses its producer at P as soon as the declaration finalizes, with no ceremony behind it.
+**On every abort and every rollback, stop the voters first.** The agent runs `voter_stop_cmd` before anything else on
+any abort it takes and on every `rollback` that proceeds; `cutover.sh abort` reminds you to stop the voter on every
+other host too. A voter left running pauses its producer at P as soon as the declaration finalizes, with no ceremony
+behind it.
 
 | Where | What the agent does | What the operator does |
 |---|---|---|
-| any abort before the freeze (declaration not finalized or of another digest, chain, H or schedule version; a preflight refusal) | stops the voter; ABORTED with nothing frozen or locked | stop every voter (all hosts); a new event, with `init` and the votes earlier |
+| any abort before the freeze (declaration not finalized or of another digest, chain, H or schedule version; a preflight refusal), or an agent stopped while ARMED and then rolled back | stops the voter; ABORTED with nothing frozen or locked | stop every voter (all hosts); a new event, with `init` and the votes earlier |
 | any failure after the freeze, before chain creation (pause timeout, snapshot timeout, source unreachable, signed abort, a transaction in H+1 … paused head, conversion, voter feed or check, fleet gate) | stops the voter; STRANDED, lock and edge freeze held and re-asserted until the agent is stopped | (1) confirm the voter is stopped (`voter_stopped_cmd`, or `systemctl is-active`); (2) stop the agent (`cutover.sh abort`: it stops it, its plain rollback refuses and prints these steps); (3) `./cutover.sh abort --force-stranded --i-understand`: resumes the producer, restores its whitelist and reopens writes, whatever hooks are configured (journaled) |
-| after chain creation (capture incomplete or stale, voter check, no confirmation quorum, a manifest command fails) | HALTED, lock held and re-asserted until the agent is stopped; ignition never started; the voter is not stopped (an `unhalt` may continue the round) | fix the cause, `unhalt`, re-run (the voter feeds and chain creation are not repeated); or decide fleet-wide to abandon the round: stop the voter, then the forced rollback |
+| after chain creation (capture incomplete or stale, voter check or no signature, no confirmation quorum, a manifest command fails) | HALTED, lock held and re-asserted until the agent is stopped; ignition never started; the voter is not stopped (an `unhalt` may continue the round) | to continue: stop the lock-holding agent (SIGTERM, or `cutover.sh abort`, whose rollback then refuses), fix the cause, `pulse-cutover unhalt --config … --i-understand`, `run` again (the voter feeds and chain creation are not repeated). To abandon, after a fleet-wide decision: stop the voter, then `./cutover.sh abort --force-after-ignite --force-stranded --i-understand` (both flags: chain creation counts as "ignition may have started"; it fences this box's target first) |
 
 Once the agent has exited (a signal, `cutover.sh abort`), **nothing re-asserts the lock**: a nodeos restart then
 drops it. The exit message and `cutover.sh abort` say so. A plain `pulse-cutover rollback` of a halt ceremony past its
 freeze refuses and changes nothing; this guard stands in for the coordinated resume guard (no `[coordination]` is
 required by this mode). A dead round is never retried with the same H (upstream `docs/xpr-cutover-operations.md`,
 "Abort and resume").
+
+**Journals from before the halt binding.** A journal whose arming record has no `halt_ceremony` binding (written by
+an agent from before this round) is refused with a `[halt_ceremony]` config, the forced rollback included. If it ran
+with exactly that `[halt_ceremony]`, `pulse-cutover run|rollback … --adopt-halt-binding` prints the binding it will
+record, journals it (`halt_binding_adopted`) and goes on; from then on the journal is a halt journal like any other.
+Journals of ceremonies without the halt ceremony keep working unchanged.
 
 ## Chain ids
 
@@ -355,15 +467,17 @@ Not implemented:
 - `join` in this mode (refused);
 - obtaining the declaration digest without running a voter (no standalone upstream tool computes it from a roster
   file without a key);
-- re-asserting the lock after the agent has exited.
+- re-asserting the lock after the agent has exited;
+- a workaround for the upstream voter's pause check on Leap 5.0.3 (see known upstream blockers): reported upstream.
 
 Verified only by unit and integration tests with mock nodes and shell fakes (`src/halt.rs`, `src/keys.rs`,
 `tests/halt_ceremony.rs`, `src/coord.rs`, `control/test/halt.test.mjs`); never run against:
 
-- a real voter (its config reload on restart, `--preflight` / `--print-digest` output), ceremony contract, nodeos 5.0.3
-  producer API or `get_block_header_state` answers (the schedule shape in particular);
-- the confirmation digest against the upstream code itself: it is implemented from the upstream source and checked
-  against an independently computed vector; run the `--print-digests` cross-check on a rehearsal;
+- a real voter (its config reload on restart, `--preflight` output, its confirmation log line), ceremony contract and
+  its `init` push, nodeos 5.0.3 producer API or `get_block_header_state` answers (the schedule shape in particular);
+- the confirmation digest against the upstream code at run time: it was reviewed field by field against the upstream
+  source and is checked against an independently computed vector; the voter-log cross-check needs a voter that signs;
+- the recommended starting values;
 - the real upstream tools: `xpr_import_check --leap-snapshot`, `xpr_halt_ceremony chain-id`, the attach tool's input
   manifest and output shape with the lags, `xpr_verify_manifest` on a real bundle;
 - a booting target with `migration_local_checkpoint_sha256` and the halt manifest;

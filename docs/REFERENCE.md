@@ -234,6 +234,7 @@ Mutating (normally driven by `install.sh` / `cutover.sh`):
 
 ```sh
 pulse-cutover run      --config ceremony.toml       # run the ceremony to LIVE (0), ABORTED or HALTED (1)
+                                                    # [--adopt-halt-binding]: docs/HALT-CEREMONY.md, abort path
 pulse-cutover loop     --config ceremony.toml --runs N
 pulse-cutover rollback --config ceremony.toml [--wait S] [--force-after-ignite] [--force-stranded --i-understand]
                                                     # what cutover.sh abort runs (exit 3 = refused, 4 = incomplete)
