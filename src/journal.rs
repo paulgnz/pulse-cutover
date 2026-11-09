@@ -177,6 +177,9 @@ pub struct Recovered {
     /// The halt ceremony: the platform chain id (64 hex, this node's own blockchain id) written into the voter config
     /// after chain creation (`halt_voter_platform_fed`).
     pub halt_voter_platform_fed: Option<String>,
+    /// The `halt_ceremony` value of the arming record: Null for a ceremony without the halt ceremony, its binding
+    /// (`config::Config::halt_binding`) otherwise. None = no arming record yet. A config whose binding differs is refused.
+    pub armed_halt: Option<Value>,
 }
 
 /// r30 round 9: one entry of the pause-episode log (`Recovered::pause_events`).
@@ -645,6 +648,19 @@ impl Journal {
                 {
                     out.armed_shadow =
                         Some(entry.data.get("shadow").cloned().unwrap_or(Value::Null));
+                }
+                // The halt ceremony binding of the arming record (null = this journal runs without it).
+                if st == State::Armed
+                    && out.armed_halt.is_none()
+                    && entry.data.get("mode").is_some()
+                {
+                    out.armed_halt = Some(
+                        entry
+                            .data
+                            .get("halt_ceremony")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
                 }
                 if st == State::Armed
                     && out.undo_tracking.is_none()

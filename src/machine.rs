@@ -174,6 +174,11 @@ pub struct Machine<'a, O: ChainOps> {
     halt_voter_fed: Option<serde_json::Value>,
     halt_manifest_sha256: Option<String>,
     halt_voter_platform_fed: Option<String>,
+    /// The halt ceremony binding of this journal's arming record (Null = without it; None = not armed yet).
+    armed_halt: Option<serde_json::Value>,
+    /// The operator passed `rollback --force-stranded --i-understand` in this process: in the halt ceremony the only
+    /// path on which the agent resumes the producer.
+    forced_release: bool,
 }
 
 /// What `pulse-cutover rollback` did. `failed` lists every step that did not succeed; the
@@ -844,6 +849,8 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             halt_voter_fed: recovered.halt_voter_fed,
             halt_manifest_sha256: recovered.halt_manifest_sha256,
             halt_voter_platform_fed: recovered.halt_voter_platform_fed,
+            armed_halt: recovered.armed_halt.clone(),
+            forced_release: false,
         }
     }
 
@@ -1676,6 +1683,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     /// closing, Err). A paused read cannot tell "our resume did not apply" from "it applied and someone else paused the
     /// producer since", so it never settles back to ours; only an operator's forced release resumes it.
     fn src_resume(&mut self, what: &str) -> Result<(), String> {
+        if self.halt_froze() && !self.forced_release {
+            return Err(format!(
+                "refusing to resume the producer ({what}): in the halt ceremony only `rollback --force-stranded \
+                 --i-understand` does, after the operator stopped the voter"
+            ));
+        }
         self.shadow_mutation_gate("resuming the source producer")?;
         self.shadow_producer_gate("resuming the source producer")?;
         let episode = self.current_episode();
@@ -1807,6 +1820,21 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         Ok(())
     }
 
+    /// The halt ceremony: a config whose `[halt_ceremony]` (on or off, P, digest, schedule version, contract, committee)
+    /// is not the one this journal armed with is refused before anything is done.
+    fn check_halt_binding(&self) -> Result<(), String> {
+        match &self.armed_halt {
+            Some(armed) if *armed != self.cfg.halt_binding() => Err(format!(
+                "refusing to operate: this journal armed with halt_ceremony = {armed} but the config says {}. A config \
+                 without the journal's [halt_ceremony] would take the default rollback path while the voter is armed. \
+                 Use the ceremony's own config. Nothing was changed. Journal: {}",
+                self.cfg.halt_binding(),
+                self.journal.path().display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// A config flipped to or from shadow (or a shadow's label, network or keys changed) since ARM: refused.
     fn check_shadow_binding(&self) -> Result<(), String> {
         match crate::shadow::journal_mismatch(self.cfg, self.armed_shadow.as_ref()) {
@@ -1826,6 +1854,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         self.journal.evidence(self.state, json!({"stopped_by_signal": true, "state": self.state.as_str(),
             "note": "SIGTERM/SIGINT: stopped at a safe point (no pause or resume half-done); `pulse-cutover run` resumes \
                      the ceremony, `pulse-cutover rollback` rolls it back"}))?;
+        if self.halt_froze() {
+            return Err(format!("{}: stopped at a safe point in {} (journaled). The halt ceremony: NOTHING re-asserts the \
+                admission lock after this exit (a nodeos restart drops it). Stop this producer's voter first and confirm it \
+                is stopped, then `pulse-cutover rollback --config <file> --force-stranded --i-understand`; or resume the \
+                ceremony with `pulse-cutover run`", crate::stop::STOPPED, self.state));
+        }
         Err(format!("{}: stopped at a safe point in {} (journaled). Resume with `pulse-cutover run`, or roll back with \
             `pulse-cutover rollback`", crate::stop::STOPPED, self.state))
     }
@@ -1857,6 +1891,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // Defense in depth (main.rs checks too): a readiness-only config never drives anything.
         self.cfg.ensure_ceremony_profile()?;
         self.check_shadow_binding()?;
+        self.check_halt_binding()?;
         self.check_mainnet_binding()?;
         self.check_mainnet_h()?;
         if self.shadow_refused {
@@ -1915,6 +1950,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             self.bind_target_vars();
         }
         if self.state == State::Halted {
+            if self.halt_froze() {
+                self.halt_hold_lock()?;
+            }
             return Err(format!(
                 "HALTED (journaled): this ceremony was sealed after ignition may have started. It will \
                  not continue or roll back on its own. After a fleet-wide decision, an operator clears \
@@ -2029,10 +2067,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                         .is_some_and(|d| crate::coord::signed_early_abort(&d, self.cfg))
                 });
             self.early_abort_armed = Some(early_abort);
+            self.armed_halt = Some(self.cfg.halt_binding());
             self.journal.transition(
                 State::Armed,
                 json!({
                     "mode": format!("{:?}", self.cfg.ceremony.mode),
+                    "halt_ceremony": self.cfg.halt_binding(),
                     "undo_tracking": true,
                     "pause_ack": true,
                     "freeze_height": self.cfg.ceremony.freeze_height,
@@ -3293,6 +3333,11 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 json!({"on_halt_hook": format!("{result:?}")}),
             )?;
         }
+        if self.halt_froze() {
+            // The halt ceremony: HALTED keeps holding the admission lock, like STRANDED, until a signal stops the agent.
+            let stopped = self.halt_hold_lock().err().unwrap_or_default();
+            return Err(format!("HALTED at {from}: {reason}. {stopped}"));
+        }
         Err(format!("HALTED at {from}: {reason}"))
     }
 
@@ -3330,6 +3375,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     ) -> Result<RollbackOutcome, String> {
         self.ensure_legacy_takeover("roll back")?;
         self.check_shadow_binding()?;
+        self.check_halt_binding()?;
         self.check_mainnet_binding()?;
         let mut notes: Vec<String> = vec![];
         // FIRST, on every path (including "already rolled back", and since rc.29 before the fleet guard, whose strand
@@ -3379,6 +3425,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 "refusing to roll back a halt ceremony past its freeze: {HALT_STRAND_WHY}. Nothing was changed."
             ));
         }
+        self.forced_release = force_stranded;
         // r30 round 7/8: a pause someone else made (a fresh read; not this journal's) is released only by an explicit
         // operator decision, and only matters when this rollback would reopen writes this journal froze.
         // Round 9 (review R9-6): the release itself is journaled only AFTER this rollback's intent (`rollback_requested`),
@@ -3388,9 +3435,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // attempt followed by a paused read) is never resumed and never left in place under a "rolled back" verdict:
         // it needs the same explicit release, whether or not writes would reopen.
         let unknown_pause_held = self.pause_unknown;
+        // The halt ceremony: after the operator's explicit release the voter's pause is resumed and the lock lifted
+        // whatever hooks are configured (a lock-only setup has no on_abort to reopen).
         let candidate = self.cfg.ceremony.mode == Mode::Producer
             && !self.paused_by_us
             && (unknown_pause_held
+                || (self.halt_froze() && force_stranded)
                 || (self.writes_closed_by_us
                     && self.cfg.hooks.on_abort.is_some()
                     && !self.step_done("on_abort")))
@@ -3650,7 +3700,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         if self.past_point_of_no_return() {
             return self.halt(reason, detail);
         }
-        // The halt ceremony: past the freeze, never an automatic resume or reopen (the voter is still armed).
+        // The halt ceremony: stop the voter first (left running it pauses the producer at P once the declaration
+        // finalizes, with no ceremony behind it); past the freeze, never an automatic resume or reopen.
+        let detail = self.halt_stop_voter(detail)?;
         if self.halt_froze() {
             return self.strand(reason, detail, HALT_STRAND_WHY);
         }
@@ -4351,8 +4403,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
 
     /// The halt ceremony is on and this journal started the freeze (the edge freeze or the admission lock).
     fn halt_froze(&self) -> bool {
-        self.cfg.halt_ceremony.is_some()
-            && self.cfg.ceremony.mode == Mode::Producer
+        self.armed_halt.as_ref().is_some_and(|b| !b.is_null())
             && (self.writes_closed_by_us || self.admission_lock.is_some())
     }
 
@@ -4372,7 +4423,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     /// stops this agent (`cutover.sh abort`, SIGTERM; it returns `STOPPED` at a safe stop point). Nothing else is done:
     /// the voter owns the pause, and only the operator's `rollback --force-stranded` reopens anything.
     fn halt_hold_lock(&mut self) -> Result<(), String> {
-        eprintln!("{}", self.stranded_message());
+        if self.state == State::Halted {
+            eprintln!("HALTED (halt ceremony): the admission lock is HELD and re-asserted until this agent is stopped. \
+                {HALT_STRAND_WHY}");
+        } else {
+            eprintln!("{}", self.stranded_message());
+        }
         self.journal.evidence(
             self.state,
             json!({"halt_holding_lock": true, "note": HALT_STRAND_WHY}),
@@ -5342,7 +5398,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         let quiescence_polls = halt_quiescence_polls(
             self.cfg.ceremony.quiescence_polls,
             self.cfg.poll_ms,
-            hc.quiescence_min_ms,
+            hc.quiescence_ms(),
         );
         loop {
             let tick = self.with_tick(|m| {
@@ -5471,6 +5527,14 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             {
                 self.journal.evidence(State::Frozen, json!({"kept_paused_on_resume": true,
                     "note": "H is already final: the scheduled snapshot needs no more blocks from this producer"}))?;
+            } else if self.halt_froze() {
+                // The halt ceremony never resumes the producer on its own (its voter is armed): seal instead.
+                self.abort(
+                    "halt ceremony: the producer is paused at the start of FROZEN before H is final, by a pause this \
+                     journal records as its own; this agent never resumes it",
+                    json!({"h": self.h()}),
+                )?;
+                return Ok(());
             } else {
                 // r30 round 11 (review R10-2): this resume closes the episode like any other (intent before the RPC,
                 // closing record after a confirming read): the next pause needs a fresh intent and ack, and a pause
@@ -6381,6 +6445,140 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         Ok(true)
     }
 
+    /// The halt ceremony: a long command (no hook deadline) while the admission lock is re-asserted on every poll tick.
+    fn run_long_sealed(&mut self, cmd: &str) -> Result<String, String> {
+        let lock_on = self.cfg.ceremony.admission_lock && self.admission_lock.is_some();
+        let tick_ms = self.cfg.poll_ms.max(250);
+        let stage = self.state;
+        let acks = self.acks_tracked;
+        let mut episode = self.current_episode();
+        let mut events = vec![];
+        let mut records = 0u32;
+        let mut last = 0u64;
+        let journal = std::cell::RefCell::new(&mut self.journal);
+        let ops = self.ops;
+        let out = ops.run_long_cancellable(cmd, &mut || {
+            if ops.now_ms().saturating_sub(last) >= tick_ms {
+                last = ops.now_ms();
+                reassert_seal(
+                    ops,
+                    &mut journal.borrow_mut(),
+                    stage,
+                    false,
+                    lock_on,
+                    acks,
+                    &mut episode,
+                    &mut events,
+                    &mut records,
+                );
+            }
+            false
+        });
+        // The lock again right after (a mock or a fast command may never poll the callback).
+        self.check_admission_lock("after a halt ceremony manifest command", None, true)?;
+        out.and_then(|o| o.ok_or_else(|| "cancelled".to_string()))
+    }
+
+    /// The halt ceremony: restart the voter after a config write (`voter_restart_cmd`, or the operator by hand with
+    /// `voter_manual_restart`) and poll `voter_check_cmd` until it passes or `voter_check_timeout_secs` runs out, keeping
+    /// the lock in place meanwhile. Ok(Err(why)) = the voter is not known to run with the new values (the caller stops).
+    fn halt_restart_and_check(
+        &mut self,
+        vars: &[(String, String)],
+    ) -> Result<Result<serde_json::Value, String>, String> {
+        let hc = self
+            .cfg
+            .halt_ceremony
+            .clone()
+            .expect("halt ceremony configured");
+        let restart = match hc.voter_restart_cmd.as_deref() {
+            Some(cmd) => match self.hook(cmd) {
+                Ok(o) => json!(o),
+                Err(e) => return Ok(Err(format!("the voter restart command failed: {e}"))),
+            },
+            None if hc.voter_manual_restart => {
+                eprintln!("halt ceremony: restart this producer's voter by hand now (voter_manual_restart); the agent \
+                           waits for voter_check_cmd");
+                self.journal.evidence(
+                    self.state,
+                    json!({"halt_voter_manual_restart_awaited": true}),
+                )?;
+                json!("by the operator (voter_manual_restart)")
+            }
+            None => return Ok(Err(
+                "no voter_restart_cmd and voter_manual_restart is off: the voter would keep the \
+                               config it started with"
+                    .into(),
+            )),
+        };
+        let check = match hc.voter_check_cmd.as_deref() {
+            None => json!(
+                "not configured (halt_ceremony.voter_check_cmd): not verified (rehearsal only)"
+            ),
+            Some(template) => {
+                let cmd = crate::ops::expand_placeholders(template, vars);
+                let deadline = self
+                    .ops
+                    .now_ms()
+                    .saturating_add(hc.voter_check_timeout_secs.saturating_mul(1000));
+                loop {
+                    match self.hook(&cmd) {
+                        Ok(o) => break json!({"cmd": cmd, "output": o}),
+                        Err(e) if self.ops.now_ms() > deadline => {
+                            return Ok(Err(format!(
+                                "voter_check_cmd did not pass within {} s: {e}",
+                                hc.voter_check_timeout_secs
+                            )))
+                        }
+                        Err(_) => {}
+                    }
+                    self.hold_source_sealed("waiting for the voter check")?;
+                    self.stop_point()?;
+                    self.ops.sleep_ms(self.cfg.poll_ms.max(1));
+                }
+            }
+        };
+        Ok(Ok(json!({"restart": restart, "check": check})))
+    }
+
+    /// The halt ceremony, on every abort: stop this producer's voter before anything else (`voter_stop_cmd`, then
+    /// `voter_stopped_cmd` when set). Never fatal: the outcome is added to the abort's detail and journaled.
+    fn halt_stop_voter(
+        &mut self,
+        mut detail: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let Some(hc) = self.cfg.halt_ceremony.clone() else {
+            return Ok(detail);
+        };
+        let outcome = match hc.voter_stop_cmd.as_deref() {
+            None => {
+                json!({"stopped": "not configured (halt_ceremony.voter_stop_cmd): STOP THE VOTER BY HAND, or it \
+                pauses this producer at P once the declaration finalizes"})
+            }
+            Some(cmd) => {
+                self.journal.evidence(
+                    self.state,
+                    json!({"side_effect": "halt_voter_stop", "cmd": cmd}),
+                )?;
+                let stop = self.hook(cmd);
+                let verified = match hc.voter_stopped_cmd.as_deref() {
+                    Some(check) if stop.is_ok() => json!(format!("{:?}", self.hook(check))),
+                    Some(_) => json!("not checked: the stop command failed"),
+                    None => json!("not checked (no voter_stopped_cmd)"),
+                };
+                json!({"stop": format!("{stop:?}"), "verified_stopped": verified})
+            }
+        };
+        self.journal
+            .evidence(self.state, json!({"halt_voter_stop": outcome.clone()}))?;
+        if let Some(o) = detail.as_object_mut() {
+            o.insert("halt_voter_stop".into(), outcome);
+        } else {
+            detail = json!({"detail": detail, "halt_voter_stop": outcome});
+        }
+        Ok(detail)
+    }
+
     /// The halt ceremony, after VERIFIED: write this node's OWN checkpoint sha256 (journaled at VERIFIED) and the
     /// migration genesis it built (re-hashed against its VERIFIED hash, and pinning that checkpoint) into the voter's
     /// config, then restart the voter. Never from a coordinator or a peer: a voter that signs another node's checkpoint
@@ -6458,19 +6656,26 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(false);
             }
         };
-        let restart = match hc.voter_restart_cmd.as_deref() {
-            Some(cmd) => match self.hook(cmd) {
-                Ok(o) => json!(o),
-                Err(e) => {
-                    self.abort(
-                        "halt ceremony: the voter restart command failed",
-                        json!({"cmd": cmd, "error": e}),
-                    )?;
-                    return Ok(false);
-                }
-            },
-            None => {
-                json!("not configured (halt_ceremony.voter_restart_cmd): restart the voter by hand")
+        let vars = vec![
+            ("voter_config".to_string(), path.display().to_string()),
+            (
+                "checkpoint_sha256".to_string(),
+                feed.checkpoint_sha256.clone(),
+            ),
+            (
+                "migration_genesis".to_string(),
+                feed.migration_genesis.display().to_string(),
+            ),
+            ("platform_chain_id".to_string(), String::new()),
+        ];
+        let restart = match self.halt_restart_and_check(&vars)? {
+            Ok(v) => v,
+            Err(why) => {
+                self.abort(
+                    "halt ceremony: the voter did not restart with this node's checkpoint and genesis",
+                    json!({"voter_config": path, "error": why}),
+                )?;
+                return Ok(false);
             }
         };
         self.journal.evidence(
@@ -6531,19 +6736,23 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(false);
             }
         };
-        let restart = match hc.voter_restart_cmd.as_deref() {
-            Some(cmd) => match self.hook(cmd) {
-                Ok(o) => json!(o),
-                Err(e) => {
-                    self.abort(
-                        "halt ceremony: the voter restart command failed (platform chain id)",
-                        json!({"cmd": cmd, "error": e}),
-                    )?;
-                    return Ok(false);
-                }
-            },
-            None => {
-                json!("not configured (halt_ceremony.voter_restart_cmd): restart the voter by hand")
+        let vars = vec![
+            ("voter_config".to_string(), path.display().to_string()),
+            (
+                "checkpoint_sha256".to_string(),
+                self.checkpoint_sha256.clone().unwrap_or_default(),
+            ),
+            ("migration_genesis".to_string(), String::new()),
+            ("platform_chain_id".to_string(), platform.clone()),
+        ];
+        let restart = match self.halt_restart_and_check(&vars)? {
+            Ok(v) => v,
+            Err(why) => {
+                self.abort(
+                    "halt ceremony: the voter did not restart with this node's platform chain id",
+                    json!({"voter_config": path, "error": why}),
+                )?;
+                return Ok(false);
             }
         };
         self.journal.evidence(
@@ -6623,12 +6832,36 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(false);
             }
             Ok(_) => {}
-            Err(e) => self.journal.evidence(
-                State::Verified,
-                json!({"halt_capture_p_recheck": {"error": e, "note": "block P could not be re-read; the capture's \
-                    own links stand"}}),
-            )?,
+            Err(e) => {
+                self.abort(
+                    "halt ceremony: block P could not be re-read from the source to confirm the capture",
+                    json!({"error": e, "p": p}),
+                )?;
+                return Ok(false);
+            }
         }
+        // The frozen schedule, from H's own header state: the keys every counted confirmation signature must recover to.
+        let roster = match std::fs::read_to_string(crate::halt::state_path(&hc.capture_dir, h))
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
+            .and_then(|v| crate::halt::roster_from_header_state(&v))
+        {
+            Ok(r) if r.len() == hc.committee_size => r,
+            Ok(r) => {
+                self.abort(
+                    "halt ceremony: halt_ceremony.committee_size is not the size of the frozen schedule at H",
+                    json!({"committee_size": hc.committee_size, "schedule_at_h": r.keys().collect::<Vec<_>>()}),
+                )?;
+                return Ok(false);
+            }
+            Err(e) => {
+                self.abort(
+                    "halt ceremony: the frozen schedule cannot be read from H's captured header state",
+                    json!({"error": e}),
+                )?;
+                return Ok(false);
+            }
+        };
         self.journal.evidence(
             State::Verified,
             json!({"halt_capture": {"h": h, "p": p, "pairs": capture.pairs,
@@ -6713,8 +6946,23 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         let mut last_heartbeat = 0u64;
         let mut reported: std::collections::BTreeSet<String> = Default::default();
         let merged = loop {
-            let collected = match source.read() {
-                Ok(files) => crate::halt::collect_confirmations(&files, hc.committee_size, &expect),
+            // The seal is maintained throughout: a nodeos restart clears the lock and the pause.
+            self.hold_source_sealed("collecting confirmations")?;
+            let collected = match source.read_all() {
+                Ok((files, skipped)) => {
+                    for name in skipped {
+                        if reported.insert(format!("skipped:{name}")) && reported.len() <= 200 {
+                            self.journal.evidence(State::Verified, json!({"halt_confirmation_skipped_name": name,
+                                "note": "not read: the name starts with `.` or does not end in `.json`"}))?;
+                        }
+                    }
+                    crate::halt::collect_confirmations(
+                        &files,
+                        hc.committee_size,
+                        &expect,
+                        Some(&roster),
+                    )
+                }
                 Err(e) => crate::halt::Collected {
                     pending: vec![(hc.confirmations_dir.display().to_string(), e)],
                     ..Default::default()
@@ -6820,6 +7068,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 self.target_blockchain_id.clone().unwrap_or_default(),
             ),
             ("capture_dir".into(), s(&hc.capture_dir)),
+            ("platform_chain_id".into(), platform.clone()),
         ];
         for (i, template) in hc.manifest_cmds.iter().enumerate() {
             let cmd = crate::ops::expand_placeholders(template, &vars);
@@ -6828,8 +7077,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 State::Verified,
                 json!({"halt_manifest_cmd": {"index": i, "cmd": cmd}}),
             )?;
-            // Long-running (the verify step restores the checkpoint): no hook deadline.
-            match self.ops.run_long(&cmd) {
+            // Long-running (the verify step restores the checkpoint): no hook deadline; the lock is re-asserted while it
+            // runs (the voter holds the pause).
+            match self.run_long_sealed(&cmd) {
                 Ok(out) => self.journal.evidence(
                     State::Verified,
                     json!({"halt_manifest_cmd_ok": {"index": i,
@@ -7083,12 +7333,18 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     pub fn join_with(&mut self, event_id: &str, reverify: bool) -> Result<State, String> {
         self.ensure_legacy_takeover("join")?;
         self.check_shadow_binding()?;
+        self.check_halt_binding()?;
         self.check_mainnet_binding()?;
         if self.shadow_refused {
             return Err(format!("refusing to join: this SHADOW journal recorded an identity refusal (the source may be a \
                 real node); a new shadow starts on a fresh journal. Journal: {}", self.journal.path().display()));
         }
         self.cfg.ensure_ceremony_profile()?;
+        if self.cfg.halt_ceremony.is_some() {
+            return Err("refusing to join: `join` is not supported with [halt_ceremony] (a joining node would need its \
+                own voter feeds and boot manifest with the halt pair). Nothing was changed."
+                .into());
+        }
         let co = self
             .cfg
             .coordination

@@ -354,13 +354,15 @@ pulse-cutover halt-capture --config ceremony.toml --check
 
 The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). The upstream restore gate needs H's block and header
 state and every (block, header state) pair H+1..P. nodeos serves a header state only while its block is still
-reversible, so the capture must run from before H until P: start it with the agent (e.g. from the on_freeze hook,
-detached: `setsid pulse-cutover halt-capture --config ... >/var/log/halt-capture.log 2>&1 &`).
+reversible, so the capture must run from before H until P: start it from the on_freeze hook, detached:
+`setsid pulse-cutover halt-capture --config <base config> >/var/log/halt-capture.log 2>&1 &`. With an `await` base
+config (no H) it uses the config `await` derived for the ceremony in progress (<journal dir>/ceremony-<event id>.toml).
 
 It polls the source API (source.rpc_url, or --rpc) and writes block-<n>.json and block-<n>.state.json for H..P into
 halt_ceremony.capture_dir, atomically. Resumable: pairs already captured and linked are kept; a block replaced by a
-micro-fork is fetched again, also after P is captured: it keeps re-reading the reversible blocks until P is
-irreversible. It ends when every pair H..P is captured, P is irreversible and the completeness check passes (exit 0), or
+micro-fork is fetched again, also after P is captured: every pass re-reads every captured block's id from the chain.
+It ends when every pair H..P is captured and reconciled, the local producer reports paused (source.producer_api_url)
+and block P's id has stayed the same for halt_ceremony.capture_stable_polls polls (exit 0), or
 when a missing pair's block is already irreversible (exit 1: the capture is lost for this H; the round cannot boot).
 --host-header sets the Host header nodeos validates (e.g. 0.0.0.0:8888 for a port-mapped container).
 
@@ -368,7 +370,7 @@ when a missing pair's block is already irreversible (exit 1: the capture is lost
 empty) and prints the report. Read-only on the chain; writes only the capture directory.";
 
 const HELP_HALT_CONFIRMATIONS: &str = "\
-pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE] [--new-chain-id HEX]
+pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE] [--new-chain-id HEX] [--print-digests]
 
 The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). Merges single-signature confirmation files (what each
 producer's voter writes to its confirmation.out_file) into the one document upstream's xpr_attach_source_block takes
@@ -382,6 +384,10 @@ platform id than this node's own) and a second signature from a producer or key 
 and never counted. Checks it cannot make (this node does not know the value yet: no journal, no capture, no
 --new-chain-id) are printed as NOT checked. Signatures are not verified here: the upstream attach and verify tools
 recover each one. Prints the count against the quorum (strictly more than two thirds of halt_ceremony.committee_size).
+Each signature is verified (from a complete capture: the frozen schedule in H's header state): the producer must be in
+the schedule, the key must be its schedule key, and the signature must recover to it over the confirmation digest; a
+bad signature never counts and never displaces a good one. --print-digests prints the digest computed per file:
+compare it with the voter's `--print-digest` output (\"digest\") on any host to cross-check the digest computation.
 Exit 0 = merged with a quorum, 3 = short of the quorum (still written when anything matched). Writes only --out
 (default: stdout).
 
@@ -924,7 +930,20 @@ fn halt_params(cfg: &Config) -> Result<(&pulse_cutover::config::HaltCeremony, u6
 }
 
 fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
-    let cfg = load_config(args)?;
+    let mut cfg = load_config(args)?;
+    // An `await` base config has no H yet: use the config `await` derived for the ceremony in progress (written at
+    // ARM as <journal dir>/ceremony-<event id>.toml), so an on_freeze hook can name the base config.
+    if cfg.ceremony.freeze_height == 0 {
+        let (id, derived, _) = pulse_cutover::coord::resumable_ceremony(&cfg).ok_or(
+            "this config has no H and no ceremony derived from it is in progress (run `await` first, or pass the \
+             derived config <journal dir>/ceremony-<event id>.toml)",
+        )?;
+        eprintln!(
+            "halt-capture: using the config derived for event {id}: {}",
+            derived.display()
+        );
+        cfg = Config::load(&derived)?;
+    }
     let (hc, h, p) = halt_params(&cfg)?;
     let dir = hc.capture_dir.clone();
     let report = |r: &pulse_cutover::halt::CaptureReport| {
@@ -947,7 +966,9 @@ fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
         };
     }
     let rpc = arg(args, "--rpc").unwrap_or_else(|| cfg.source.rpc_url.clone());
-    let src = pulse_cutover::halt::HttpPairSource::new(&rpc, arg(args, "--host-header"));
+    let src = pulse_cutover::halt::HttpPairSource::new(&rpc, arg(args, "--host-header"))
+        .with_producer_api(&cfg.source.producer_api_url);
+    let mut watch = pulse_cutover::halt::CaptureWatch::default();
     let timeout_ms = arg(args, "--timeout-secs")
         .map(|v| {
             v.parse::<u64>()
@@ -971,9 +992,10 @@ fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
                     );
                     last = t.through;
                 }
-                // Done only once P is irreversible: until then a micro-fork can still replace a captured block, and the
-                // next pass re-reads the reversible ones and fetches a replaced pair again.
-                if t.settled {
+                // Complete once every pair is captured and reconciled with the chain, the producer is paused, and P's id
+                // stayed the same for capture_stable_polls polls (LIB never reaches P once everyone pauses there).
+                use pulse_cutover::halt::PairSource;
+                if watch.observe(&t, src.producer_paused(), hc.capture_stable_polls) {
                     let r = pulse_cutover::halt::check_capture(&dir, h, p)?;
                     report(&r);
                     return Ok(());
@@ -999,7 +1021,8 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
     let from = arg(args, "--from")
         .map(PathBuf::from)
         .unwrap_or_else(|| hc.confirmations_dir.clone());
-    let files = pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read()?;
+    let (files, skipped_names) =
+        pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read_all()?;
     // What this node knows of its own ceremony: H, P and the declaration digest from the config; the cut block id, its
     // own checkpoint and blockchain id from its journal; P's block id from a complete capture; the successor id from
     // --new-chain-id. Never from the files being merged. Unknown ones are listed as skipped.
@@ -1009,7 +1032,7 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
         halt_height: Some(h),
         pause_height: Some(p),
         halt_block_id: rec.cut_block_id.clone(),
-        pause_block_id: capture.map(|c| c.p_block_id),
+        pause_block_id: capture.as_ref().map(|c| c.p_block_id.clone()),
         checkpoint_sha256: rec.checkpoint_sha256.clone(),
         declaration_digest: hc.declaration_digest.clone(),
         new_chain_id: arg(args, "--new-chain-id"),
@@ -1025,7 +1048,39 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
             skipped.join(", ")
         );
     }
-    let c = pulse_cutover::halt::collect_confirmations(&files, hc.committee_size, &expect);
+    let roster = capture.as_ref().and_then(|_| {
+        std::fs::read_to_string(pulse_cutover::halt::state_path(&hc.capture_dir, h))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|v| pulse_cutover::halt::roster_from_header_state(&v).ok())
+    });
+    if roster.is_none() {
+        eprintln!("halt-confirmations: NOT checked: signatures (no complete capture with H's header state yet)");
+    }
+    for name in &skipped_names {
+        eprintln!("halt-confirmations: not read (name starts with `.` or does not end in `.json`): {name}");
+    }
+    if flag(args, "--print-digests") {
+        for (f, doc) in &files {
+            let d = doc.as_ref().map_err(|e| e.clone()).and_then(|v| {
+                let mut body = v.clone();
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("signatures");
+                }
+                pulse_cutover::halt::confirmation_digest(&body)
+            });
+            match d {
+                Ok(d) => eprintln!("halt-confirmations: digest {} {f}", hex::encode(d)),
+                Err(e) => eprintln!("halt-confirmations: digest ? {f}: {e}"),
+            }
+        }
+    }
+    let c = pulse_cutover::halt::collect_confirmations(
+        &files,
+        hc.committee_size,
+        &expect,
+        roster.as_ref(),
+    );
     for i in &c.ignored {
         eprintln!("halt-confirmations: ignored: {i}");
     }

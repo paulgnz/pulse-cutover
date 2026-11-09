@@ -235,14 +235,28 @@ pub fn write_voter_fields(path: &Path, fields: &[(&str, String)]) -> Result<bool
         conf.insert((*k).into(), json!(v));
     }
     let text = serde_json::to_string_pretty(&Value::Object(cfg)).expect("json") + "\n";
-    let perms = std::fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .permissions();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".pulse-cutover.tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, perms).map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+    // Keep owner and group (a root agent must not leave a root-owned file a non-root voter cannot read), then the mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let kept = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
+        let now = std::fs::metadata(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        if now.uid() != uid || now.gid() != gid {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "cannot keep the voter config's owner {uid}:{gid} on the rewritten file ({kept:?}): run the agent as \
+                 root or as that owner, or the voter cannot read its config"
+            ));
+        }
+    }
+    std::fs::set_permissions(&tmp, meta.permissions())
+        .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("rename {} over {}: {e}", tmp.display(), path.display()))?;
     Ok(true)
@@ -298,6 +312,10 @@ pub trait PairSource {
     fn head_lib(&self) -> Result<(u64, u64), String>;
     fn block(&self, n: u64) -> Result<Value, String>;
     fn header_state(&self, n: u64) -> Result<Value, String>;
+    /// The local producer reports paused (`/v1/producer/paused`). Err when not configured or unreachable.
+    fn producer_paused(&self) -> Result<bool, String> {
+        Err("no producer API configured".into())
+    }
 }
 
 /// [`PairSource`] over a nodeos HTTP API. `host_header`: Leap validates the Host header against its listening address,
@@ -305,6 +323,7 @@ pub trait PairSource {
 pub struct HttpPairSource {
     base: String,
     host_header: Option<String>,
+    producer_api: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -313,6 +332,7 @@ impl HttpPairSource {
         HttpPairSource {
             base: base.trim_end_matches('/').to_string(),
             host_header,
+            producer_api: None,
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(std::time::Duration::from_secs(5))
                 .timeout(std::time::Duration::from_secs(15))
@@ -320,8 +340,18 @@ impl HttpPairSource {
         }
     }
 
+    /// Also read the local producer's paused state from this producer API base.
+    pub fn with_producer_api(mut self, base: &str) -> Self {
+        self.producer_api = Some(base.trim_end_matches('/').to_string());
+        self
+    }
+
     fn post(&self, path: &str, body: Value) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base);
+        self.post_to(&self.base, path, body)
+    }
+
+    fn post_to(&self, base: &str, path: &str, body: Value) -> Result<Value, String> {
+        let url = format!("{base}{path}");
         let mut req = self.agent.post(&url);
         if let Some(h) = &self.host_header {
             req = req.set("Host", h);
@@ -360,6 +390,15 @@ impl PairSource for HttpPairSource {
             "/v1/chain/get_block_header_state",
             json!({"block_num_or_id": n.to_string()}),
         )
+    }
+    fn producer_paused(&self) -> Result<bool, String> {
+        let base = self
+            .producer_api
+            .as_deref()
+            .ok_or("no producer API configured")?;
+        let v = self.post_to(base, "/v1/producer/paused", json!({}))?;
+        v.as_bool()
+            .ok_or_else(|| format!("/v1/producer/paused answered {v}"))
     }
 }
 
@@ -434,8 +473,9 @@ pub struct CaptureTick {
     pub done: bool,
     /// Pairs fetched (and written) in this pass.
     pub fetched: u64,
-    /// Done, and P is irreversible: no micro-fork can replace a captured block any more.
-    pub settled: bool,
+    /// When done: the captured id of block P, after every captured block was reconciled with the chain this pass.
+    /// The capture is complete once this stays the same for some polls with the producer paused (`halt-capture`).
+    pub p_block_id: Option<String>,
 }
 
 /// One capture pass over H..=min(head, P), resumable: pairs already captured and linked are kept; a missing pair is
@@ -479,7 +519,7 @@ pub fn capture_tick(
                     through,
                     done: false,
                     fetched,
-                    settled: false,
+                    p_block_id: None,
                 })
             }
         };
@@ -516,7 +556,7 @@ pub fn capture_tick(
                     through: (n - 1 > h).then(|| n - 2),
                     done: false,
                     fetched,
-                    settled: false,
+                    p_block_id: None,
                 });
             }
         }
@@ -528,16 +568,29 @@ pub fn capture_tick(
         n += 1;
     }
     let mut done = through == Some(p);
-    // Until P is irreversible a micro-fork can still replace a captured block: re-read the ids of the reversible ones
-    // and drop a replaced pair and everything after it (the next pass fetches them again, still reversible).
-    if done && lib < p {
-        for n in (lib + 1).max(h)..=p {
-            let id = src.block(n).and_then(|b| block_id_at(&b, n, "block")).ok();
+    // Reconcile every captured block with the chain, at or below LIB too (a micro-fork that crossed LIB between two
+    // polls must not pass as settled): a replaced pair and everything after it is dropped and fetched again while its
+    // header state is still served; a replaced block that is already irreversible loses the capture.
+    if done {
+        for n in h..=p {
+            let id = match src.block(n).and_then(|b| block_id_at(&b, n, "block")) {
+                Ok(id) => id,
+                Err(_) => {
+                    done = false; // cannot confirm this pass
+                    break;
+                }
+            };
             let stored = stored_pair(dir, n).ok().map(|(id, _)| id);
-            if id.is_some() && id != stored {
+            if Some(&id) != stored.as_ref() {
                 for m in n..=p {
                     let _ = std::fs::remove_file(block_path(dir, m));
                     let _ = std::fs::remove_file(state_path(dir, m));
+                }
+                if lib >= n {
+                    return Err(format!(
+                        "capture lost to finality: block {n} was replaced on the chain (now {id}) and is irreversible \
+                         (LIB {lib}): its header state can no longer be captured"
+                    ));
                 }
                 through = (n > h).then(|| n - 1);
                 done = false;
@@ -545,14 +598,54 @@ pub fn capture_tick(
             }
         }
     }
+    let p_block_id = if done {
+        stored_pair(dir, p).ok().map(|(id, _)| id)
+    } else {
+        None
+    };
     Ok(CaptureTick {
         head,
         lib,
         through,
         done,
         fetched,
-        settled: done && lib >= p,
+        p_block_id,
     })
+}
+
+/// When `halt-capture` is complete: every pair H..P captured, linked and reconciled with the chain ([`capture_tick`]
+/// `done`), the local producer reports paused, and block P's id has stayed the same for `needed` consecutive polls.
+/// "P irreversible" cannot be the criterion: once every producer pauses at P, LIB stops short of P.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptureWatch {
+    stable: u32,
+    last_p: Option<String>,
+}
+
+impl CaptureWatch {
+    /// Feed one pass; true once complete.
+    pub fn observe(
+        &mut self,
+        tick: &CaptureTick,
+        paused: Result<bool, String>,
+        needed: u32,
+    ) -> bool {
+        match (&tick.p_block_id, paused) {
+            (Some(id), Ok(true)) if tick.done => {
+                if self.last_p.as_ref() == Some(id) {
+                    self.stable += 1;
+                } else {
+                    self.stable = 1;
+                    self.last_p = Some(id.clone());
+                }
+            }
+            _ => {
+                self.stable = 0;
+                self.last_p = None;
+            }
+        }
+        self.stable >= needed
+    }
 }
 
 /// A complete capture of H..=P.
@@ -642,28 +735,40 @@ impl ConfirmationSource {
     /// Every candidate file, in file-name order, with its parsed JSON or why it could not be read (unreadable, not JSON
     /// yet). Err only when the drop location itself cannot be listed.
     pub fn read(&self) -> Result<Vec<DropFile>, String> {
+        self.read_all().map(|(files, _)| files)
+    }
+
+    /// [`read`](Self::read), plus the names in the drop that are never read (they start with `.` or do not end in
+    /// `.json`: temporary names of the drop convention, or stray files), for reporting.
+    pub fn read_all(&self) -> Result<(Vec<DropFile>, Vec<String>), String> {
         match self {
             ConfirmationSource::FileDrop(path) => {
+                let mut skipped = vec![];
                 let mut files: Vec<PathBuf> = if path.is_dir() {
-                    std::fs::read_dir(path)
+                    let mut v = vec![];
+                    for p in std::fs::read_dir(path)
                         .map_err(|e| format!("read {}: {e}", path.display()))?
                         .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| {
-                            p.extension().is_some_and(|x| x == "json")
-                                && !p
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.starts_with('.'))
-                                && p.is_file()
-                        })
-                        .collect()
+                    {
+                        let dot = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'));
+                        if p.extension().is_some_and(|x| x == "json") && !dot && p.is_file() {
+                            v.push(p);
+                        } else {
+                            skipped.push(p.display().to_string());
+                        }
+                    }
+                    v
                 } else if path.is_file() {
                     vec![path.clone()]
                 } else {
                     vec![]
                 };
                 files.sort();
-                Ok(files
+                skipped.sort();
+                let files = files
                     .into_iter()
                     .map(|f| {
                         let doc = std::fs::read_to_string(&f)
@@ -674,7 +779,8 @@ impl ConfirmationSource {
                             });
                         (f.display().to_string(), doc)
                     })
-                    .collect())
+                    .collect();
+                Ok((files, skipped))
             }
         }
     }
@@ -757,6 +863,112 @@ impl ConfirmationExpect {
     }
 }
 
+/// The upstream confirmation's signing domain (`pulsevm_chain_types` migration.rs `HALT_CONFIRMATION_DOMAIN_V3`).
+pub const CONFIRMATION_DOMAIN_V3: &[u8] = b"PULSEVM-XPR-HALT-CONFIRMATION-v3";
+/// The only confirmation version upstream signs and verifies (`HaltConfirmation::VERSION`).
+pub const CONFIRMATION_VERSION: u64 = 3;
+
+fn hex32(body: &Value, k: &str) -> Result<[u8; 32], String> {
+    let s = body[k]
+        .as_str()
+        .ok_or_else(|| format!("{k} is not a string"))?;
+    let v = hex::decode(s).map_err(|e| format!("{k} is not hex: {e}"))?;
+    v.try_into().map_err(|_| format!("{k} is not 32 bytes"))
+}
+
+/// The confirmation's signing digest, exactly as upstream `HaltConfirmation::digest` computes it: sha256 of the domain
+/// `PULSEVM-XPR-HALT-CONFIRMATION-v3` || declaration digest || H (u32 big endian) || P (u32 big endian) || block P id
+/// || block H id || checkpoint sha256 || successor id || platform id, the six ids as raw 32 bytes from hex. Any other
+/// version is refused, as upstream does. Cross-check on a host: `pulse-cutover halt-confirmations --print-digests`
+/// prints this digest per file; the voter's `--print-digest` prints its own (`"role": "confirmation"`, `"digest"`).
+pub fn confirmation_digest(body: &Value) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    if body["version"].as_u64() != Some(CONFIRMATION_VERSION) {
+        return Err(format!(
+            "confirmation version {} is not {CONFIRMATION_VERSION}",
+            body["version"]
+        ));
+    }
+    let u32_of = |k: &str| -> Result<u32, String> {
+        body[k]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("{k} is not a u32"))
+    };
+    let mut m = Vec::with_capacity(CONFIRMATION_DOMAIN_V3.len() + 32 * 6 + 8);
+    m.extend_from_slice(CONFIRMATION_DOMAIN_V3);
+    m.extend_from_slice(&hex32(body, "declaration_digest")?);
+    m.extend_from_slice(&u32_of("halt_height")?.to_be_bytes());
+    m.extend_from_slice(&u32_of("pause_height")?.to_be_bytes());
+    for k in [
+        "pause_block_id",
+        "halt_block_id",
+        "checkpoint_sha256",
+        "new_chain_id",
+        "platform_chain_id",
+    ] {
+        m.extend_from_slice(&hex32(body, k)?);
+    }
+    Ok(sha2::Sha256::digest(&m).into())
+}
+
+/// The frozen schedule: producer -> compressed signing key.
+pub type Roster = std::collections::BTreeMap<String, [u8; 33]>;
+
+/// The active schedule from H's header state (`get_block_header_state` as `halt-capture` stores it): every producer
+/// with its single K1 key. Accepts the Leap 5 shape (`active_schedule.producers[].authority = [0, {keys: [{key}]}]`)
+/// and the legacy one (`block_signing_key`).
+pub fn roster_from_header_state(state: &Value) -> Result<Roster, String> {
+    let producers = state["active_schedule"]["producers"]
+        .as_array()
+        .ok_or("the header state has no active_schedule.producers")?;
+    let mut out = Roster::new();
+    for p in producers {
+        let name = p["producer_name"]
+            .as_str()
+            .ok_or("a schedule entry has no producer_name")?;
+        let key = p["authority"][1]["keys"][0]["key"]
+            .as_str()
+            .or_else(|| p["block_signing_key"].as_str())
+            .ok_or_else(|| format!("schedule entry {name} has no signing key"))?;
+        out.insert(name.to_string(), crate::keys::parse_public_k1(key)?);
+    }
+    if out.is_empty() {
+        return Err("the header state's active schedule is empty".into());
+    }
+    Ok(out)
+}
+
+/// Why one signature entry of a confirmation does not count (None = it verifies): the producer must be in the frozen
+/// schedule, its claimed key must be that producer's schedule key, and the signature must recover to it over
+/// [`confirmation_digest`] of the body.
+pub fn signature_problem(body: &Value, sig: &Value, roster: &Roster) -> Option<String> {
+    let producer = sig["producer"].as_str().unwrap_or("");
+    let Some(want) = roster.get(producer) else {
+        return Some(format!("{producer} is not in the frozen schedule"));
+    };
+    match sig["key"].as_str().map(crate::keys::parse_public_k1) {
+        Some(Ok(k)) if k == *want => {}
+        Some(Ok(_)) => return Some("the claimed key is not the producer's schedule key".into()),
+        Some(Err(e)) => return Some(e),
+        None => return Some("no key".into()),
+    }
+    let digest = match confirmation_digest(body) {
+        Ok(d) => d,
+        Err(e) => return Some(e),
+    };
+    let recovered = sig["signature"]
+        .as_str()
+        .ok_or_else(|| "no signature".to_string())
+        .and_then(crate::keys::parse_signature_k1)
+        .and_then(|c| crate::keys::recover_k1(&c, &digest));
+    match recovered {
+        Ok(k) if k == *want => None,
+        Ok(_) => Some("the signature recovers to another key".into()),
+        Err(e) => Some(e),
+    }
+}
+
 /// The confirmations of this node's ceremony, merged: one body, every distinct signer once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedConfirmations {
@@ -810,6 +1022,7 @@ pub fn collect_confirmations(
     files: &[DropFile],
     total: usize,
     expect: &ConfirmationExpect,
+    roster: Option<&Roster>,
 ) -> Collected {
     let mut out = Collected::default();
     let mut groups: Vec<(Value, Vec<(String, Value)>)> = vec![];
@@ -853,7 +1066,19 @@ pub fn collect_confirmations(
             );
             continue;
         }
-        let entries = list.iter().map(|s| (name.clone(), s.clone()));
+        // A signature that does not verify never counts, and so can never displace a valid one at de-duplication.
+        let mut good = vec![];
+        for sig in list {
+            match roster.map(|r| signature_problem(&body, sig, r)) {
+                Some(Some(why)) => out.ignored.push(json!({"file": name, "reason": format!(
+                    "bad signature from {}: {why}", sig["producer"].as_str().unwrap_or(""))})),
+                _ => good.push((name.clone(), sig.clone())),
+            }
+        }
+        if good.is_empty() {
+            continue;
+        }
+        let entries = good.into_iter();
         match groups.iter_mut().find(|(b, _)| *b == body) {
             Some((_, sigs)) => sigs.extend(entries),
             None => groups.push((body, entries.collect())),
@@ -1141,17 +1366,43 @@ mod tests {
         );
         let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
         assert_eq!(
-            (t.done, t.fetched, t.settled),
-            (true, 0, false),
-            "an idempotent re-run fetches nothing; P is not irreversible yet (LIB 98)"
+            (t.done, t.fetched, t.p_block_id.clone()),
+            (true, 0, Some(id(105, "aa"))),
+            "an idempotent re-run fetches nothing"
         );
-        c.head.set(115);
-        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
-        assert!(t.done && t.settled, "LIB 105 >= P: settled {t:?}");
     }
 
     #[test]
-    fn capture_keeps_watching_until_p_is_irreversible_and_refetches_a_late_replacement() {
+    fn capture_is_complete_once_p_is_stable_with_the_producer_paused_not_when_p_is_irreversible() {
+        let dir = tempfile::tempdir().unwrap();
+        // Everyone paused at P = 105: the head stays at 105 and LIB never reaches it.
+        let c = Chain::new(105, 10);
+        let mut w = CaptureWatch::default();
+        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
+        assert!(t.done && t.lib < 105);
+        assert!(
+            !w.observe(&t, Ok(false), 3),
+            "the producer is not paused yet"
+        );
+        assert!(!w.observe(&t, Ok(true), 3));
+        assert!(
+            !w.observe(&t, Err("unreachable".into()), 3),
+            "unknown is not paused"
+        );
+        assert!(!w.observe(&t, Ok(true), 3));
+        assert!(!w.observe(&t, Ok(true), 3));
+        assert!(
+            w.observe(&t, Ok(true), 3),
+            "three stable polls with the producer paused"
+        );
+        // P replaced: the count starts again.
+        c.tag.borrow_mut().insert(105, "bb");
+        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
+        assert!(!t.done && !w.observe(&t, Ok(true), 3));
+    }
+
+    #[test]
+    fn capture_refetches_a_late_replacement_while_it_is_reversible() {
         let dir = tempfile::tempdir().unwrap();
         let c = Chain::new(106, 10);
         assert!(capture_tick(&c, dir.path(), 100, 105).unwrap().done);
@@ -1162,10 +1413,26 @@ mod tests {
         assert!(!t.done && !block_path(dir.path(), 104).exists(), "{t:?}");
         assert_eq!(t.through, Some(103));
         let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
-        assert!(t.done && !t.settled);
+        assert!(t.done);
         assert_eq!(
             check_capture(dir.path(), 100, 105).unwrap().p_block_id,
             id(105, "bb")
+        );
+    }
+
+    #[test]
+    fn capture_reconciles_blocks_a_fork_carried_past_lib_and_loses_them() {
+        // Captured with LIB 96. Between two polls a fork replaces 103 and LIB moves to 104 (past 103): the stored 103
+        // is no longer the chain's and its replacement's header state cannot be served. Lost, never "settled".
+        let dir = tempfile::tempdir().unwrap();
+        let c = Chain::new(106, 10);
+        assert!(capture_tick(&c, dir.path(), 100, 105).unwrap().done);
+        c.tag.borrow_mut().insert(103, "bb");
+        c.head.set(114);
+        let e = capture_tick(&c, dir.path(), 100, 105).unwrap_err();
+        assert!(
+            e.contains("block 103 was replaced") && e.contains("LIB 104"),
+            "{e}"
         );
     }
 
@@ -1277,7 +1544,7 @@ mod tests {
                 )
             })
             .collect();
-        let c = collect_confirmations(&docs, 21, &expect());
+        let c = collect_confirmations(&docs, 21, &expect(), None);
         let m = c.merged.clone().unwrap();
         assert!(m.quorum && c.ignored.is_empty() && c.pending.is_empty());
         assert_eq!(m.signers.len(), 15);
@@ -1285,7 +1552,7 @@ mod tests {
         assert_eq!(m.confirmation["halt_height"], 120);
         assert_eq!(c.summary(21)["needed"], 15);
         assert!(
-            !collect_confirmations(&docs[..14], 21, &expect())
+            !collect_confirmations(&docs[..14], 21, &expect(), None)
                 .merged
                 .unwrap()
                 .quorum
@@ -1325,7 +1592,7 @@ mod tests {
             ),
             file("j.json", conf("bpj", "PUB_K1_j", &c)),
         ];
-        let got = collect_confirmations(&docs, 4, &expect());
+        let got = collect_confirmations(&docs, 4, &expect(), None);
         let m = got.merged.clone().unwrap();
         assert_eq!(m.signers, ["bpa", "bpb", "bpj"]);
         assert!(m.quorum, "3 of 4");
@@ -1361,10 +1628,157 @@ mod tests {
             file("b.json", conf("bpb", "PUB_K1_b", &c)),
             file("z.json", odd),
         ];
-        let got = collect_confirmations(&docs, 4, &loose);
+        let got = collect_confirmations(&docs, 4, &loose, None);
         assert_eq!(got.merged.unwrap().signers, ["bpa", "bpb"]);
         assert!(got.ignored[0].to_string().contains("smaller group"));
-        assert!(collect_confirmations(&[], 4, &expect()).merged.is_none());
+        assert!(collect_confirmations(&[], 4, &expect(), None)
+            .merged
+            .is_none());
+    }
+
+    #[test]
+    fn confirmation_digest_matches_the_upstream_layout() {
+        // Expected value computed independently (Python hashlib) from the upstream layout: sha256 of
+        // "PULSEVM-XPR-HALT-CONFIRMATION-v3" || dd*32 || be32(120) || be32(180) || aa*32 || bb*32 || cc*32 || ee*32 || ff*32.
+        let body = json!({"version": 3, "declaration_digest": "dd".repeat(32), "halt_height": 120, "pause_height": 180,
+            "pause_block_id": "aa".repeat(32), "halt_block_id": "bb".repeat(32), "checkpoint_sha256": "cc".repeat(32),
+            "new_chain_id": "ee".repeat(32), "platform_chain_id": "ff".repeat(32)});
+        assert_eq!(
+            hex::encode(confirmation_digest(&body).unwrap()),
+            "cf6a67dd958bcc18f1afe1305838a95641fb923f21737d01349232a8ef27cdec"
+        );
+        let mut v2 = body.clone();
+        v2["version"] = json!(2);
+        assert!(confirmation_digest(&v2).unwrap_err().contains("version"));
+        let mut short = body;
+        short["halt_block_id"] = json!("bb");
+        assert!(confirmation_digest(&short)
+            .unwrap_err()
+            .contains("halt_block_id"));
+    }
+
+    fn pk_of(n: u8) -> [u8; 33] {
+        crate::keys::public_of_private_k1(&crate::keys::format_private_k1(&[n; 32])).unwrap()
+    }
+
+    fn roster4() -> Roster {
+        ["bpa", "bpb", "bpc", "bpd"]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.to_string(), pk_of(i as u8 + 1)))
+            .collect()
+    }
+
+    fn signed(producer: &str, n: u8, body: &Value) -> Value {
+        let sig = crate::keys::sign_k1(&[n; 32], &confirmation_digest(body).unwrap()).unwrap();
+        let mut doc = body.clone();
+        doc["signatures"] = json!([{"producer": producer, "key": crate::keys::format_public_k1(&pk_of(n)), "signature": sig}]);
+        doc
+    }
+
+    fn body3() -> Value {
+        let mut b = conf("x", "x", &"c".repeat(64));
+        b.as_object_mut().unwrap().remove("signatures");
+        b["version"] = json!(3);
+        b
+    }
+
+    #[test]
+    fn signatures_are_verified_and_a_bad_one_never_vetoes_a_valid_quorum() {
+        let body = body3();
+        let roster = roster4();
+        assert_eq!(
+            signature_problem(&body, &signed("bpa", 1, &body)["signatures"][0], &roster),
+            None
+        );
+        // A non-empty but invalid signature, first in name order for bpa: it must not count, and must not displace
+        // bpa's later valid file.
+        let mut forged = signed("bpa", 1, &body);
+        forged["signatures"][0]["signature"] =
+            signed("bpb", 2, &body)["signatures"][0]["signature"].clone();
+        let mut garbled = signed("bpb", 2, &body);
+        garbled["signatures"][0]["signature"] = json!("SIG_K1_notbase58");
+        let outsider = signed("bpz", 9, &body);
+        let mut wrong_key = signed("bpc", 3, &body);
+        wrong_key["signatures"][0]["key"] = json!(crate::keys::format_public_k1(&pk_of(4)));
+        let docs = vec![
+            file("a0-forged.json", forged),
+            file("a1.json", signed("bpa", 1, &body)),
+            file("b0-garbled.json", garbled),
+            file("b1.json", signed("bpb", 2, &body)),
+            file("c0-wrongkey.json", wrong_key),
+            file("c1.json", signed("bpc", 3, &body)),
+            file("z.json", outsider),
+        ];
+        let got = collect_confirmations(&docs, 4, &expect(), Some(&roster));
+        let m = got.merged.clone().unwrap();
+        assert_eq!(m.signers, ["bpa", "bpb", "bpc"]);
+        assert!(m.quorum, "the valid quorum stands");
+        let reasons = got
+            .ignored
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for f in ["a0-forged", "b0-garbled", "c0-wrongkey", "z.json"] {
+            assert!(
+                reasons.contains(f) && reasons.contains("bad signature"),
+                "{f}: {reasons}"
+            );
+        }
+        assert!(reasons.contains("recovers to another key"), "{reasons}");
+        assert!(reasons.contains("not in the frozen schedule"));
+        assert!(reasons.contains("not the producer's schedule key"));
+        // Without a roster (the standalone command before a capture) signatures are not checked.
+        assert_eq!(
+            collect_confirmations(&docs[..1], 4, &expect(), None)
+                .merged
+                .unwrap()
+                .signers,
+            ["bpa"]
+        );
+    }
+
+    #[test]
+    fn the_roster_comes_from_h_header_state() {
+        let pk = crate::keys::format_public_k1(&pk_of(1));
+        let state = json!({"active_schedule": {"version": 7, "producers": [
+            {"producer_name": "bpa", "authority": [0, {"threshold": 1, "keys": [{"key": pk, "weight": 1}]}]}]}});
+        assert_eq!(roster_from_header_state(&state).unwrap()["bpa"], pk_of(1));
+        let legacy = json!({"active_schedule": {"producers": [{"producer_name": "bpa", "block_signing_key": pk}]}});
+        assert_eq!(roster_from_header_state(&legacy).unwrap().len(), 1);
+        assert!(roster_from_header_state(&json!({})).is_err());
+    }
+
+    #[test]
+    fn voter_config_rewrite_keeps_its_group() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("voter.json");
+            std::fs::write(&p, r#"{"confirmation":{}}"#).unwrap();
+            let mine = std::fs::metadata(&p).unwrap().gid();
+            // Another group this user belongs to: a file written fresh would get another group than this one.
+            let mut groups = vec![0 as libc::gid_t; 64];
+            // SAFETY: the buffer holds 64 entries, as passed.
+            let n = unsafe { libc::getgroups(64, groups.as_mut_ptr()) };
+            let other = groups[..n.max(0) as usize]
+                .iter()
+                .copied()
+                .find(|g| *g != mine);
+            let Some(other) = other else {
+                eprintln!("no second group for this user: the group-preservation path is not exercised here");
+                return;
+            };
+            std::os::unix::fs::chown(&p, None, Some(other)).unwrap();
+            assert!(write_voter_platform(&p, &"07".repeat(32)).unwrap());
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().gid(),
+                other,
+                "the group survives the rewrite"
+            );
+        }
     }
 
     #[test]
@@ -1385,6 +1799,11 @@ mod tests {
             .as_ref()
             .unwrap_err()
             .contains("not (yet) valid JSON"));
+        let (_, skipped) = ConfirmationSource::FileDrop(dir.path().to_path_buf())
+            .read_all()
+            .unwrap();
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped[0].ends_with(".c.json") && skipped[1].ends_with("notes.txt"));
         let missing = ConfirmationSource::FileDrop(dir.path().join("nope"))
             .read()
             .unwrap();

@@ -748,10 +748,11 @@ pub struct HaltCeremony {
     #[serde(default = "default_halt_pause_timeout")]
     pub pause_timeout_secs: u64,
     /// The voter's pause counts only once the head has been still for at least this long (as well as
-    /// `ceremony.quiescence_polls` polls; the poll count is raised to cover it): one full producer turn (12 blocks of
-    /// 500 ms = 6000 ms), so a producer whose slot comes next and has not paused yet is seen. Default 6000.
-    #[serde(default = "default_quiescence_min_ms")]
-    pub quiescence_min_ms: u64,
+    /// `ceremony.quiescence_polls` polls; the poll count is raised to cover it). Default: one full schedule round,
+    /// `committee_size` x 12 blocks x 500 ms (126 s for 21 producers): only then has every scheduled producer had its
+    /// slot and shown it stopped. Shorter is a production-profile problem.
+    #[serde(default)]
+    pub quiescence_min_ms: Option<u64>,
     /// The ceremony contract account (upstream `contracts/cutover`). Right before the freeze the agent reads its
     /// `ceremony` singleton and refuses to lock unless the declaration for H is FINALIZED: the lock refuses every
     /// transaction, the remaining declaration votes included, and the voters pause only after a finalized declaration.
@@ -767,8 +768,33 @@ pub struct HaltCeremony {
     #[serde(default)]
     pub voter_config: Option<PathBuf>,
     /// Restarts the voter after its config changed (e.g. `systemctl restart xpr-cutover-voter`). Needs `voter_config`.
+    /// Required by the production profile; without it `voter_manual_restart` must be set.
     #[serde(default)]
     pub voter_restart_cmd: Option<String>,
+    /// The operator restarts the voter by hand after each config write (no `voter_restart_cmd`): the agent then waits
+    /// for `voter_check_cmd` to pass before it records the feed as done. Default false.
+    #[serde(default)]
+    pub voter_manual_restart: bool,
+    /// Exits 0 once the voter runs with the values just written (e.g. the unit is active and started after the config
+    /// file changed). Polled after every voter restart until `voter_check_timeout_secs`; a failure stops the ceremony
+    /// (before chain creation: STRANDED; after it: HALTED). Placeholders: {voter_config}, {checkpoint_sha256},
+    /// {migration_genesis}, {platform_chain_id}. Required by the production profile and by `voter_manual_restart`.
+    #[serde(default)]
+    pub voter_check_cmd: Option<String>,
+    #[serde(default = "default_voter_check_timeout")]
+    pub voter_check_timeout_secs: u64,
+    /// Stops this producer's voter (e.g. `systemctl stop xpr-cutover-voter`). Run first on every abort: a voter left
+    /// running pauses its producer at P once the declaration finalizes, with no ceremony behind it. Required by the
+    /// production profile.
+    #[serde(default)]
+    pub voter_stop_cmd: Option<String>,
+    /// Optional: exits 0 only when the voter is stopped; run after `voter_stop_cmd`.
+    #[serde(default)]
+    pub voter_stopped_cmd: Option<String>,
+    /// `halt-capture`: the capture is complete once every pair H..P is captured and linked, the producer reports paused,
+    /// and block P's id has stayed the same for this many polls. Default 10.
+    #[serde(default = "default_capture_stable_polls")]
+    pub capture_stable_polls: u32,
     /// File-drop source of the collected confirmations: a directory of single-signature confirmation files (each
     /// producer's voter `out_file`) or one merged file. The manifest step merges them (`halt-confirmations` does the
     /// same by hand). A network coordinator source is not implemented.
@@ -780,10 +806,8 @@ pub struct HaltCeremony {
     /// 1800.
     #[serde(default = "default_confirmations_timeout")]
     pub confirmations_timeout_secs: u64,
-    /// Prints the successor chain id the confirmations bind (`new_chain_id`), computed from this node's own migration
-    /// genesis: upstream `xpr_halt_ceremony chain-id --genesis {genesis}`. Its last output line must be 64 hex. Unset:
-    /// the agent does not check it and leaves it to the verify command (`xpr_verify_manifest --genesis`), journaled; a
-    /// production-profile problem.
+    /// REQUIRED. Prints the successor chain id the confirmations bind (`new_chain_id`), computed from this node's own
+    /// migration genesis: upstream `xpr_halt_ceremony chain-id --genesis {genesis}`. Its last 64-hex output line counts.
     #[serde(default)]
     pub successor_id_cmd: Option<String>,
     /// The commands that build the boot manifest with the halt pair, run in order after chain creation and before
@@ -791,7 +815,8 @@ pub struct HaltCeremony {
     /// must succeed; any failure stops the agent before ignition (it halts: chain creation has happened). The result
     /// (`{manifest_out}`) replaces the boot manifest and its sha256 is journaled. Placeholders: {checkpoint_manifest},
     /// {checkpoint}, {manifest_out}, {genesis}, {chain_config}, {block_h}, {halt_state}, {post_pairs},
-    /// {confirmation}, {fragment}, {sidecar}, {h}, {p}, {source_rpc}, {contract}, {blockchain_id}, {capture_dir}.
+    /// {confirmation}, {fragment}, {sidecar}, {h}, {p}, {source_rpc}, {contract}, {blockchain_id},
+    /// {platform_chain_id} (the blockchain id as 64 hex), {capture_dir}.
     #[serde(default)]
     pub manifest_cmds: Vec<String>,
 }
@@ -802,8 +827,21 @@ fn default_min_stop_window() -> u64 {
 fn default_halt_pause_timeout() -> u64 {
     1800
 }
-fn default_quiescence_min_ms() -> u64 {
-    6000
+/// One producer's turn: 12 blocks of 500 ms.
+pub const PRODUCER_TURN_MS: u64 = 12 * 500;
+fn default_voter_check_timeout() -> u64 {
+    120
+}
+fn default_capture_stable_polls() -> u32 {
+    10
+}
+
+impl HaltCeremony {
+    /// The effective quiescence window: `quiescence_min_ms`, or one full schedule round.
+    pub fn quiescence_ms(&self) -> u64 {
+        self.quiescence_min_ms
+            .unwrap_or(self.committee_size as u64 * PRODUCER_TURN_MS)
+    }
 }
 fn default_committee_size() -> usize {
     21
@@ -1399,6 +1437,22 @@ impl Config {
         if hc.voter_restart_cmd.is_some() && hc.voter_config.is_none() {
             return Err("halt_ceremony.voter_restart_cmd needs halt_ceremony.voter_config".into());
         }
+        if hc.voter_config.is_some() && hc.voter_restart_cmd.is_none() && !hc.voter_manual_restart {
+            return Err("halt_ceremony.voter_config needs voter_restart_cmd (or voter_manual_restart = true with \
+                        voter_check_cmd): the voter reads its config only at start"
+                .into());
+        }
+        if hc.voter_manual_restart && hc.voter_check_cmd.is_none() {
+            return Err("halt_ceremony.voter_manual_restart needs voter_check_cmd (the agent waits for it to pass)".into());
+        }
+        if hc.successor_id_cmd.is_none() {
+            return Err("halt_ceremony.successor_id_cmd is required: the confirmations' successor chain id must be \
+                        computed from this node's own genesis (xpr_halt_ceremony chain-id --genesis {genesis})"
+                .into());
+        }
+        if hc.capture_stable_polls == 0 {
+            return Err("halt_ceremony.capture_stable_polls must be at least 1".into());
+        }
         if let Some(n) = &hc.ceremony_contract {
             if n.is_empty()
                 || n.len() > 12
@@ -1420,6 +1474,22 @@ impl Config {
             .map_err(|e| format!("halt_ceremony.stop_height: {e}"))?;
         }
         Ok(())
+    }
+
+    /// The halt ceremony parameters a journal is bound to at ARM (Null without `[halt_ceremony]`): a later run, rollback
+    /// or join with a config whose binding differs is refused, so a config without the section can never take the
+    /// default rollback path on a journal whose voter may still be armed.
+    pub fn halt_binding(&self) -> serde_json::Value {
+        match &self.halt_ceremony {
+            None => serde_json::Value::Null,
+            Some(hc) => serde_json::json!({
+                "stop_height": hc.stop_height,
+                "declaration_digest": hc.declaration_digest.as_ref().map(|d| d.to_lowercase()),
+                "schedule_version": hc.schedule_version,
+                "ceremony_contract": hc.ceremony_contract,
+                "committee_size": hc.committee_size,
+            }),
+        }
     }
 
     /// r30 round 7/8: Some(why) when this is an XPR mainnet ceremony-profile config without an explicit
@@ -1598,11 +1668,18 @@ impl Config {
             if hc.voter_config.is_none() {
                 out.push("halt_ceremony.voter_config is not set (the voter must sign this node's own checkpoint, fed by the agent)".into());
             }
-            if hc.quiescence_min_ms < default_quiescence_min_ms() {
-                out.push(format!("halt_ceremony.quiescence_min_ms = {} is shorter than one producer turn (12 blocks x 500 ms = 6000 ms)", hc.quiescence_min_ms));
+            let round = hc.committee_size as u64 * PRODUCER_TURN_MS;
+            if hc.quiescence_ms() < round {
+                out.push(format!("halt_ceremony.quiescence_min_ms = {} is shorter than one schedule round ({} producers x 12 blocks x 500 ms = {round} ms)", hc.quiescence_ms(), hc.committee_size));
             }
-            if hc.successor_id_cmd.is_none() {
-                out.push("halt_ceremony.successor_id_cmd is not set (the confirmations' successor chain id is then checked only by the verify command)".into());
+            for (k, unset) in [
+                ("voter_restart_cmd", hc.voter_restart_cmd.is_none()),
+                ("voter_check_cmd", hc.voter_check_cmd.is_none()),
+                ("voter_stop_cmd", hc.voter_stop_cmd.is_none()),
+            ] {
+                if unset {
+                    out.push(format!("halt_ceremony.{k} is not set (the agent must restart, check and, on an abort, stop the voter itself)"));
+                }
             }
             if hc.manifest_cmds.is_empty() {
                 out.push("halt_ceremony.manifest_cmds is empty (the target refuses to boot without the halt pair in its manifest)".into());
