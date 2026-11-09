@@ -730,6 +730,15 @@ pub struct HaltCeremony {
     /// 0 = not known yet (an `await` base config); `run` refuses 0.
     #[serde(default)]
     pub stop_height: u64,
+    /// The declaration digest (64 hex) the producers vote on, written by `await` from the SIGNED event's
+    /// `declaration_digest`. It binds the source chain, H, the frozen schedule and the ceremony contract account; the
+    /// declaration check before the freeze and every counted confirmation must carry exactly it. `run` refuses none.
+    #[serde(default)]
+    pub declaration_digest: Option<String>,
+    /// The frozen schedule's version the declaration names, from the SIGNED event's `schedule_version`. Required by
+    /// `run` when `ceremony_contract` is set (the contract row must carry it).
+    #[serde(default)]
+    pub schedule_version: Option<u64>,
     /// P − H must be at least this many blocks (and at most 4096, the upstream gate's limit). Set it from the measured
     /// finality lag: P − H >= 2 × (head − LIB) + 12, or the snapshot of H never finalizes. Default 12.
     #[serde(default = "default_min_stop_window")]
@@ -738,6 +747,11 @@ pub struct HaltCeremony {
     /// voter and the head still. Past it the ceremony aborts (docs/HALT-CEREMONY.md, abort path). Default 1800.
     #[serde(default = "default_halt_pause_timeout")]
     pub pause_timeout_secs: u64,
+    /// The voter's pause counts only once the head has been still for at least this long (as well as
+    /// `ceremony.quiescence_polls` polls; the poll count is raised to cover it): one full producer turn (12 blocks of
+    /// 500 ms = 6000 ms), so a producer whose slot comes next and has not paused yet is seen. Default 6000.
+    #[serde(default = "default_quiescence_min_ms")]
+    pub quiescence_min_ms: u64,
     /// The ceremony contract account (upstream `contracts/cutover`). Right before the freeze the agent reads its
     /// `ceremony` singleton and refuses to lock unless the declaration for H is FINALIZED: the lock refuses every
     /// transaction, the remaining declaration votes included, and the voters pause only after a finalized declaration.
@@ -766,6 +780,12 @@ pub struct HaltCeremony {
     /// 1800.
     #[serde(default = "default_confirmations_timeout")]
     pub confirmations_timeout_secs: u64,
+    /// Prints the successor chain id the confirmations bind (`new_chain_id`), computed from this node's own migration
+    /// genesis: upstream `xpr_halt_ceremony chain-id --genesis {genesis}`. Its last output line must be 64 hex. Unset:
+    /// the agent does not check it and leaves it to the verify command (`xpr_verify_manifest --genesis`), journaled; a
+    /// production-profile problem.
+    #[serde(default)]
+    pub successor_id_cmd: Option<String>,
     /// The commands that build the boot manifest with the halt pair, run in order after chain creation and before
     /// ignition (upstream order: `xpr_scan_contract_votes`, `xpr_attach_source_block`, `xpr_verify_manifest`). Each
     /// must succeed; any failure stops the agent before ignition (it halts: chain creation has happened). The result
@@ -781,6 +801,9 @@ fn default_min_stop_window() -> u64 {
 }
 fn default_halt_pause_timeout() -> u64 {
     1800
+}
+fn default_quiescence_min_ms() -> u64 {
+    6000
 }
 fn default_committee_size() -> usize {
     21
@@ -1366,6 +1389,13 @@ impl Config {
                 crate::halt::MAX_STOP_WINDOW_BLOCKS
             ));
         }
+        if let Some(d) = &hc.declaration_digest {
+            if crate::halt::hex64(d).is_none() {
+                return Err(format!(
+                    "halt_ceremony.declaration_digest {d:?} is not 64 hex characters"
+                ));
+            }
+        }
         if hc.voter_restart_cmd.is_some() && hc.voter_config.is_none() {
             return Err("halt_ceremony.voter_restart_cmd needs halt_ceremony.voter_config".into());
         }
@@ -1568,6 +1598,12 @@ impl Config {
             if hc.voter_config.is_none() {
                 out.push("halt_ceremony.voter_config is not set (the voter must sign this node's own checkpoint, fed by the agent)".into());
             }
+            if hc.quiescence_min_ms < default_quiescence_min_ms() {
+                out.push(format!("halt_ceremony.quiescence_min_ms = {} is shorter than one producer turn (12 blocks x 500 ms = 6000 ms)", hc.quiescence_min_ms));
+            }
+            if hc.successor_id_cmd.is_none() {
+                out.push("halt_ceremony.successor_id_cmd is not set (the confirmations' successor chain id is then checked only by the verify command)".into());
+            }
             if hc.manifest_cmds.is_empty() {
                 out.push("halt_ceremony.manifest_cmds is empty (the target refuses to boot without the halt pair in its manifest)".into());
             }
@@ -1723,13 +1759,19 @@ impl Config {
             return Err("ceremony.freeze_height is 0: this config waits for a coordinator event. Run `pulse-cutover await` with it (H comes from the signed event), or set freeze_height"
                 .into());
         }
-        if self
-            .halt_ceremony
-            .as_ref()
-            .is_some_and(|hc| hc.stop_height == 0)
-        {
-            return Err("halt_ceremony.stop_height is 0: the agreed stop height P comes from the signed event (`pulse-cutover await`) or is typed in with H"
-                .into());
+        if let Some(hc) = &self.halt_ceremony {
+            if hc.stop_height == 0 {
+                return Err("halt_ceremony.stop_height is 0: the agreed stop height P comes from the signed event (`pulse-cutover await`) or is typed in with H"
+                    .into());
+            }
+            if hc.declaration_digest.is_none() {
+                return Err("halt_ceremony.declaration_digest is not set: it comes from the signed event (`pulse-cutover await`; coord.mjs event --declaration-digest)"
+                    .into());
+            }
+            if hc.ceremony_contract.is_some() && hc.schedule_version.is_none() {
+                return Err("halt_ceremony.schedule_version is not set: it comes from the signed event (`pulse-cutover await`; coord.mjs event --schedule-version)"
+                    .into());
+            }
         }
         Ok(())
     }

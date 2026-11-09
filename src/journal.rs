@@ -174,6 +174,9 @@ pub struct Recovered {
     /// the verify command passed and BEFORE it replaced the boot manifest; `halt_manifest_installed` then carries it as
     /// the new `boot_manifest_sha256`.
     pub halt_manifest_sha256: Option<String>,
+    /// The halt ceremony: the platform chain id (64 hex, this node's own blockchain id) written into the voter config
+    /// after chain creation (`halt_voter_platform_fed`).
+    pub halt_voter_platform_fed: Option<String>,
 }
 
 /// r30 round 9: one entry of the pause-episode log (`Recovered::pause_events`).
@@ -904,6 +907,13 @@ impl Journal {
                 if let Some(c) = entry.data.get("checkpoint_sha256").and_then(|v| v.as_str()) {
                     out.checkpoint_sha256 = Some(c.to_string());
                 }
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_voter_platform_fed")
+                .and_then(|v| v.as_str())
+            {
+                out.halt_voter_platform_fed = Some(v.to_string());
             }
             if let Some(v) = entry.data.get("halt_voter_fed").filter(|v| v.is_object()) {
                 out.halt_voter_fed = Some(v.clone());

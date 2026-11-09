@@ -67,16 +67,29 @@ fn abi_u64(v: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
-/// The ceremony contract's `ceremony` singleton (`get_table_rows` rows) must show a FINALIZED declaration for this H
-/// before the admission lock starts: the lock refuses every transaction, the remaining declaration votes included, and
-/// the voters only pause their producers once the declaration has its quorum. None = finalized for H.
-pub fn declaration_problem(rows: &[Value], h: u64) -> Option<String> {
+/// What this node expects of the ceremony contract's declaration: the signed event's digest and schedule version, the
+/// event's H, and this node's source chain id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationExpect {
+    pub h: u64,
+    pub source_chain_id: String,
+    pub declaration_digest: String,
+    pub schedule_version: u64,
+}
+
+/// The ceremony contract's `ceremony` singleton (`get_table_rows` rows) must show a FINALIZED declaration of exactly
+/// this ceremony before the admission lock starts: same H, same source chain, same schedule version, and the digest the
+/// signed event names (which binds the frozen roster and the contract account). The lock refuses every transaction,
+/// the remaining declaration votes included, and the voters only pause their producers once the declaration has its
+/// quorum. A finalized row for another roster or digest is refused like an unfinalized one. None = all good.
+pub fn declaration_problem(rows: &[Value], want: &DeclarationExpect) -> Option<String> {
     let Some(row) = rows.first() else {
         return Some(
             "no ceremony row: the declaration was never initialized on the ceremony contract"
                 .into(),
         );
     };
+    let h = want.h;
     match row.get("h").and_then(abi_u64) {
         Some(x) if x == h => {}
         Some(x) => {
@@ -86,12 +99,71 @@ pub fn declaration_problem(rows: &[Value], h: u64) -> Option<String> {
         }
         None => return Some(format!("the ceremony row has no readable h: {row}")),
     }
+    let text = |k: &str| row.get(k).and_then(|v| v.as_str()).map(str::to_lowercase);
+    if text("source_chain_id").as_deref() != Some(want.source_chain_id.to_lowercase().as_str()) {
+        return Some(format!(
+            "the ceremony row's source_chain_id {:?} is not this chain ({})",
+            text("source_chain_id"),
+            want.source_chain_id
+        ));
+    }
+    match row.get("schedule_version").and_then(abi_u64) {
+        Some(v) if v == want.schedule_version => {}
+        other => {
+            return Some(format!(
+                "the ceremony row's schedule_version {other:?} is not the signed event's {}",
+                want.schedule_version
+            ))
+        }
+    }
+    if text("declaration_digest").as_deref()
+        != Some(want.declaration_digest.to_lowercase().as_str())
+    {
+        return Some(format!(
+            "the ceremony row's declaration_digest {:?} is not the signed event's {} (another roster, H, chain or \
+             contract account)",
+            text("declaration_digest"),
+            want.declaration_digest
+        ));
+    }
     match row.get("finalized").and_then(abi_bool) {
         Some(true) => None,
         Some(false) => Some(format!(
             "the declaration for H = {h} is not finalized (no 2/3+1 quorum of declaration votes yet)"
         )),
         None => Some(format!("the ceremony row has no readable finalized flag: {row}")),
+    }
+}
+
+/// 64 lowercase hex characters, or None.
+pub fn hex64(s: &str) -> Option<String> {
+    let s = s.trim();
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_lowercase())
+}
+
+/// A MetalGo blockchain id as the voter and the upstream tools bind it: 64 hex characters. Accepts what the voter's
+/// `parse_chain_id` accepts: 64 hex, base58 of the 32 raw bytes, or CB58 (base58 of the 32 bytes plus the last four
+/// bytes of their sha256, the form `create_chain_cmd` prints).
+pub fn platform_id_hex(id: &str) -> Result<String, String> {
+    if let Some(h) = hex64(id) {
+        return Ok(h);
+    }
+    let raw = bs58::decode(id.trim())
+        .into_vec()
+        .map_err(|e| format!("blockchain id {id:?} is neither hex nor base58: {e}"))?;
+    match raw.len() {
+        32 => Ok(hex::encode(raw)),
+        36 => {
+            use sha2::Digest;
+            let sum = sha2::Sha256::digest(&raw[..32]);
+            if raw[32..] != sum[28..] {
+                return Err(format!("blockchain id {id:?}: CB58 checksum mismatch"));
+            }
+            Ok(hex::encode(&raw[..32]))
+        }
+        n => Err(format!(
+            "blockchain id {id:?} decodes to {n} bytes, want 32 (or 36 with the CB58 checksum)"
+        )),
     }
 }
 
@@ -109,6 +181,16 @@ impl VoterFeed {
         json!({"checkpoint_sha256": self.checkpoint_sha256,
             "migration_genesis": self.migration_genesis.display().to_string()})
     }
+
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("checkpoint_sha256", self.checkpoint_sha256.clone()),
+            (
+                "migration_genesis",
+                self.migration_genesis.display().to_string(),
+            ),
+        ]
+    }
 }
 
 fn read_json_object(path: &Path, what: &str) -> Result<serde_json::Map<String, Value>, String> {
@@ -122,34 +204,20 @@ fn read_json_object(path: &Path, what: &str) -> Result<serde_json::Map<String, V
     }
 }
 
-/// Does the voter config already carry `feed` (`confirmation.checkpoint_sha256` and `confirmation.migration_genesis`)?
-pub fn voter_config_holds(path: &Path, feed: &VoterFeed) -> Result<bool, String> {
+/// Does the voter config's `confirmation` object already carry every one of `fields`?
+pub fn voter_fields_hold(path: &Path, fields: &[(&str, String)]) -> Result<bool, String> {
     let cfg = read_json_object(path, "voter config")?;
     let c = cfg.get("confirmation");
-    Ok(c.and_then(|c| c.get("checkpoint_sha256"))
-        .and_then(|v| v.as_str())
-        == Some(feed.checkpoint_sha256.as_str())
-        && c.and_then(|c| c.get("migration_genesis"))
-            .and_then(|v| v.as_str())
-            == Some(feed.migration_genesis.display().to_string().as_str()))
+    Ok(fields
+        .iter()
+        .all(|(k, v)| c.and_then(|c| c.get(*k)).and_then(|x| x.as_str()) == Some(v.as_str())))
 }
 
-/// Write `feed` into the voter's JSON config (`confirmation.checkpoint_sha256`, `confirmation.migration_genesis`),
-/// keeping every other field and the file's permissions; written to a temporary file next to it and renamed over it.
-/// Ok(true) = the file changed, Ok(false) = it already held exactly these values (nothing written).
-pub fn write_voter_config(path: &Path, feed: &VoterFeed) -> Result<bool, String> {
-    if feed.checkpoint_sha256.len() != 64
-        || !feed
-            .checkpoint_sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(format!(
-            "refusing to feed the voter a checkpoint sha256 that is not 64 hex characters ({:?})",
-            feed.checkpoint_sha256
-        ));
-    }
-    if voter_config_holds(path, feed)? {
+/// Write `fields` into the voter's JSON config under `confirmation`, keeping every other field and the file's
+/// permissions; written to a temporary file next to it and renamed over it. Ok(true) = the file changed, Ok(false) = it
+/// already held exactly these values (nothing written).
+pub fn write_voter_fields(path: &Path, fields: &[(&str, String)]) -> Result<bool, String> {
+    if voter_fields_hold(path, fields)? {
         return Ok(false);
     }
     let mut cfg = read_json_object(path, "voter config")?;
@@ -163,11 +231,9 @@ pub fn write_voter_config(path: &Path, feed: &VoterFeed) -> Result<bool, String>
                 path.display()
             )
         })?;
-    conf.insert("checkpoint_sha256".into(), json!(feed.checkpoint_sha256));
-    conf.insert(
-        "migration_genesis".into(),
-        json!(feed.migration_genesis.display().to_string()),
-    );
+    for (k, v) in fields {
+        conf.insert((*k).into(), json!(v));
+    }
     let text = serde_json::to_string_pretty(&Value::Object(cfg)).expect("json") + "\n";
     let perms = std::fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -180,6 +246,30 @@ pub fn write_voter_config(path: &Path, feed: &VoterFeed) -> Result<bool, String>
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("rename {} over {}: {e}", tmp.display(), path.display()))?;
     Ok(true)
+}
+
+/// Does the voter config already carry `feed` (`confirmation.checkpoint_sha256` and `confirmation.migration_genesis`)?
+pub fn voter_config_holds(path: &Path, feed: &VoterFeed) -> Result<bool, String> {
+    voter_fields_hold(path, &feed.fields())
+}
+
+/// Write `feed` into the voter's JSON config (`confirmation.checkpoint_sha256`, `confirmation.migration_genesis`).
+pub fn write_voter_config(path: &Path, feed: &VoterFeed) -> Result<bool, String> {
+    if hex64(&feed.checkpoint_sha256).is_none() {
+        return Err(format!(
+            "refusing to feed the voter a checkpoint sha256 that is not 64 hex characters ({:?})",
+            feed.checkpoint_sha256
+        ));
+    }
+    write_voter_fields(path, &feed.fields())
+}
+
+/// Write this node's own blockchain id (64 hex) into the voter config as `confirmation.platform_chain_id`.
+pub fn write_voter_platform(path: &Path, platform_hex: &str) -> Result<bool, String> {
+    let h = hex64(platform_hex).ok_or(format!(
+        "refusing to feed the voter a platform chain id that is not 64 hex characters ({platform_hex:?})"
+    ))?;
+    write_voter_fields(path, &[("platform_chain_id", h)])
 }
 
 // ------------------------------------------------------------------------------------------------ header capture --
@@ -344,6 +434,8 @@ pub struct CaptureTick {
     pub done: bool,
     /// Pairs fetched (and written) in this pass.
     pub fetched: u64,
+    /// Done, and P is irreversible: no micro-fork can replace a captured block any more.
+    pub settled: bool,
 }
 
 /// One capture pass over H..=min(head, P), resumable: pairs already captured and linked are kept; a missing pair is
@@ -387,6 +479,7 @@ pub fn capture_tick(
                     through,
                     done: false,
                     fetched,
+                    settled: false,
                 })
             }
         };
@@ -423,6 +516,7 @@ pub fn capture_tick(
                     through: (n - 1 > h).then(|| n - 2),
                     done: false,
                     fetched,
+                    settled: false,
                 });
             }
         }
@@ -433,12 +527,31 @@ pub fn capture_tick(
         through = Some(n);
         n += 1;
     }
+    let mut done = through == Some(p);
+    // Until P is irreversible a micro-fork can still replace a captured block: re-read the ids of the reversible ones
+    // and drop a replaced pair and everything after it (the next pass fetches them again, still reversible).
+    if done && lib < p {
+        for n in (lib + 1).max(h)..=p {
+            let id = src.block(n).and_then(|b| block_id_at(&b, n, "block")).ok();
+            let stored = stored_pair(dir, n).ok().map(|(id, _)| id);
+            if id.is_some() && id != stored {
+                for m in n..=p {
+                    let _ = std::fs::remove_file(block_path(dir, m));
+                    let _ = std::fs::remove_file(state_path(dir, m));
+                }
+                through = (n > h).then(|| n - 1);
+                done = false;
+                break;
+            }
+        }
+    }
     Ok(CaptureTick {
         head,
         lib,
         through,
-        done: through == Some(p),
+        done,
         fetched,
+        settled: done && lib >= p,
     })
 }
 
@@ -511,25 +624,38 @@ pub fn post_pair_args(dir: &Path, h: u64, p: u64) -> String {
 
 // --------------------------------------------------------------------------------------------------- confirmations --
 
+/// One candidate confirmation file: its name, and its JSON or why it could not be read yet.
+pub type DropFile = (String, Result<Value, String>);
+
 /// Where the collected confirmations come from. Only [`ConfirmationSource::FileDrop`] exists: single-signature
 /// confirmation files (what each producer's voter writes to its `confirmation.out_file`) dropped into one directory, or
-/// one already merged file. EXTENSION POINT, NOT IMPLEMENTED: a network coordinator (the voter's `coordinator_url`
-/// endpoints `/cutover/params` and `/cutover/confirmations`) would be another variant here.
+/// one already merged file. The drop convention: write under a temporary name, then rename to `<producer>.json` (a
+/// rename is atomic; a file still being written under its final name is read as unreadable and retried). Names that
+/// start with `.` or do not end in `.json` are never read. EXTENSION POINT, NOT IMPLEMENTED: a network coordinator (the
+/// voter's `coordinator_url` endpoints `/cutover/params` and `/cutover/confirmations`) would be another variant here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmationSource {
     FileDrop(PathBuf),
 }
 
 impl ConfirmationSource {
-    /// The confirmation documents, named by file, in file-name order. A directory yields every `*.json` file in it.
-    pub fn read(&self) -> Result<Vec<(String, Value)>, String> {
+    /// Every candidate file, in file-name order, with its parsed JSON or why it could not be read (unreadable, not JSON
+    /// yet). Err only when the drop location itself cannot be listed.
+    pub fn read(&self) -> Result<Vec<DropFile>, String> {
         match self {
             ConfirmationSource::FileDrop(path) => {
                 let mut files: Vec<PathBuf> = if path.is_dir() {
                     std::fs::read_dir(path)
                         .map_err(|e| format!("read {}: {e}", path.display()))?
                         .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.extension().is_some_and(|x| x == "json") && p.is_file())
+                        .filter(|p| {
+                            p.extension().is_some_and(|x| x == "json")
+                                && !p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with('.'))
+                                && p.is_file()
+                        })
                         .collect()
                 } else if path.is_file() {
                     vec![path.clone()]
@@ -537,16 +663,18 @@ impl ConfirmationSource {
                     vec![]
                 };
                 files.sort();
-                files
+                Ok(files
                     .into_iter()
                     .map(|f| {
-                        let text = std::fs::read_to_string(&f)
-                            .map_err(|e| format!("read {}: {e}", f.display()))?;
-                        let v: Value = serde_json::from_str(&text)
-                            .map_err(|e| format!("{} is not JSON: {e}", f.display()))?;
-                        Ok((f.display().to_string(), v))
+                        let doc = std::fs::read_to_string(&f)
+                            .map_err(|e| format!("unreadable: {e}"))
+                            .and_then(|t| {
+                                serde_json::from_str::<Value>(&t)
+                                    .map_err(|e| format!("not (yet) valid JSON: {e}"))
+                            });
+                        (f.display().to_string(), doc)
                     })
-                    .collect()
+                    .collect())
             }
         }
     }
@@ -557,7 +685,13 @@ pub fn quorum_met(signed: usize, total: usize) -> bool {
     total > 0 && signed * 3 > total * 2
 }
 
-/// What every confirmation must bind, from this node's own ceremony (never from the files themselves).
+/// The smallest quorum for a committee of `total`.
+pub fn quorum_needed(total: usize) -> usize {
+    total * 2 / 3 + 1
+}
+
+/// What every counted confirmation must bind, from this node's own ceremony (never from the files themselves). The
+/// state machine sets every field; the standalone `halt-confirmations` command may leave some unknown and says which.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfirmationExpect {
     pub halt_height: Option<u64>,
@@ -565,9 +699,65 @@ pub struct ConfirmationExpect {
     pub halt_block_id: Option<String>,
     pub pause_block_id: Option<String>,
     pub checkpoint_sha256: Option<String>,
+    pub declaration_digest: Option<String>,
+    pub new_chain_id: Option<String>,
+    pub platform_chain_id: Option<String>,
 }
 
-/// The merged confirmation: one template, every signature.
+impl ConfirmationExpect {
+    /// The checks this expectation cannot make (fields left unknown).
+    pub fn skipped(&self) -> Vec<&'static str> {
+        let mut out = vec![];
+        for (k, unknown) in [
+            ("halt_height", self.halt_height.is_none()),
+            ("pause_height", self.pause_height.is_none()),
+            ("halt_block_id", self.halt_block_id.is_none()),
+            ("pause_block_id", self.pause_block_id.is_none()),
+            ("checkpoint_sha256", self.checkpoint_sha256.is_none()),
+            ("declaration_digest", self.declaration_digest.is_none()),
+            ("new_chain_id", self.new_chain_id.is_none()),
+            ("platform_chain_id", self.platform_chain_id.is_none()),
+        ] {
+            if unknown {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// How `body` differs from this node's expectations (empty = it confirms this node's ceremony).
+    pub fn differences(&self, body: &Value) -> Vec<String> {
+        let field = |k: &str| body.get(k).cloned().unwrap_or(Value::Null);
+        let mut out = vec![];
+        for (k, want) in [
+            ("halt_height", self.halt_height),
+            ("pause_height", self.pause_height),
+        ] {
+            if let Some(w) = want {
+                if field(k).as_u64() != Some(w) {
+                    out.push(format!("{k} {} (this node's is {w})", field(k)));
+                }
+            }
+        }
+        for (k, want) in [
+            ("halt_block_id", &self.halt_block_id),
+            ("pause_block_id", &self.pause_block_id),
+            ("checkpoint_sha256", &self.checkpoint_sha256),
+            ("declaration_digest", &self.declaration_digest),
+            ("new_chain_id", &self.new_chain_id),
+            ("platform_chain_id", &self.platform_chain_id),
+        ] {
+            if let Some(w) = want {
+                if !field(k).as_str().is_some_and(|v| v.eq_ignore_ascii_case(w)) {
+                    out.push(format!("{k} {} (this node's own is {w})", field(k)));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The confirmations of this node's ceremony, merged: one body, every distinct signer once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedConfirmations {
     pub confirmation: Value,
@@ -576,147 +766,148 @@ pub struct MergedConfirmations {
     pub quorum: bool,
 }
 
-impl MergedConfirmations {
-    pub fn summary(&self) -> Value {
-        json!({"signed": self.signers.len(), "total": self.total, "quorum": self.quorum,
-            "needed": self.total * 2 / 3 + 1, "signers": self.signers})
+/// One collection pass over the drop: the matching group (possibly short of the quorum), what was ignored and why, and
+/// what could not be read yet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Collected {
+    pub merged: Option<MergedConfirmations>,
+    /// `{file, reason, ...}` for every file or signature not counted: malformed, another ceremony (with the
+    /// differences), a duplicate producer or key (the first one counts), another body that also passes the checks.
+    pub ignored: Vec<Value>,
+    /// Files that could not be read or parsed (a write in progress): retried on the next pass.
+    pub pending: Vec<(String, String)>,
+}
+
+impl Collected {
+    pub fn summary(&self, total: usize) -> Value {
+        let signed = self.merged.as_ref().map(|m| m.signers.len()).unwrap_or(0);
+        json!({"signed": signed, "total": total, "needed": quorum_needed(total),
+            "quorum": self.merged.as_ref().is_some_and(|m| m.quorum),
+            "signers": self.merged.as_ref().map(|m| m.signers.clone()).unwrap_or_default(),
+            "ignored": self.ignored, "pending": self.pending.iter().map(|(f, e)| json!({"file": f, "error": e})).collect::<Vec<_>>()})
+    }
+
+    /// Platform chain ids other than `own` that ignored files bind: a host created or joined another chain.
+    pub fn other_platform_ids(&self, own: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .ignored
+            .iter()
+            .filter_map(|i| i["platform_chain_id"].as_str().map(str::to_lowercase))
+            .filter(|p| !p.eq_ignore_ascii_case(own))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 }
 
-/// Merge confirmation documents (each the voter's `HaltConfirmation` JSON with its `signatures`) into the single
-/// document the upstream attach tool takes (`--confirmation`). Every document must carry the identical unsigned body
-/// (version, declaration digest, H, P, both block ids, checkpoint, successor and platform ids) and that body must bind
-/// `expect`; a producer or key that signs twice, in one file or across files, is refused (never silently deduplicated:
-/// two different signatures from one key mean two different bodies or a broken signer). The signatures themselves are
-/// NOT verified here: the upstream attach and verify tools recover every one of them.
-pub fn merge_confirmations(
-    docs: &[(String, Value)],
+/// Collect the confirmations (each the voter's `HaltConfirmation` JSON with its `signatures`) into the single document
+/// the upstream attach tool takes (`--confirmation`). Tolerant: one dissenting or malformed file never vetoes the
+/// rest. Files are grouped by their unsigned body; only bodies that match `expect` (this node's own ceremony) count;
+/// among those the largest group is used. Within it a producer or key counts once (the first file in name order). The
+/// signatures themselves are NOT verified here: the upstream attach and verify tools recover every one of them.
+pub fn collect_confirmations(
+    files: &[DropFile],
     total: usize,
     expect: &ConfirmationExpect,
-) -> Result<MergedConfirmations, String> {
-    if docs.is_empty() {
-        return Err("no confirmation files".into());
-    }
-    let mut template: Option<(String, Value)> = None;
-    let mut sigs: Vec<(String, Value)> = vec![];
-    for (name, doc) in docs {
-        let obj = doc
-            .as_object()
-            .ok_or(format!("{name}: a confirmation must be a JSON object"))?;
-        let list = obj
-            .get("signatures")
-            .and_then(|s| s.as_array())
-            .ok_or(format!("{name}: no signatures list"))?;
+) -> Collected {
+    let mut out = Collected::default();
+    let mut groups: Vec<(Value, Vec<(String, Value)>)> = vec![];
+    for (name, doc) in files {
+        let doc = match doc {
+            Ok(d) => d,
+            Err(e) => {
+                out.pending.push((name.clone(), e.clone()));
+                continue;
+            }
+        };
+        let Some(obj) = doc.as_object() else {
+            out.ignored
+                .push(json!({"file": name, "reason": "malformed: not a JSON object"}));
+            continue;
+        };
+        let list = obj.get("signatures").and_then(|s| s.as_array());
+        let well_formed = list.is_some_and(|l| {
+            l.iter().all(|s| {
+                ["producer", "key", "signature"].iter().all(|k| {
+                    s.get(*k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.is_empty())
+                })
+            })
+        });
+        let Some(list) = list.filter(|_| well_formed) else {
+            out.ignored.push(json!({"file": name,
+                "reason": "malformed: no signatures list, or an entry without producer, key or signature"}));
+            continue;
+        };
         let mut body = obj.clone();
         body.remove("signatures");
         let body = Value::Object(body);
-        match &template {
-            None => template = Some((name.clone(), body)),
-            Some((first, t)) if *t != body => {
-                let differs: Vec<&String> = t
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|m| m.keys())
-                    .chain(body.as_object().into_iter().flat_map(|m| m.keys()))
-                    .filter(|k| t.get(k.as_str()) != body.get(k.as_str()))
-                    .collect();
-                return Err(format!(
-                    "{name} confirms a different body than {first} (differs in {}): every producer must sign the same \
-                     confirmation",
-                    differs
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            Some(_) => {}
+        let diff = expect.differences(&body);
+        if !diff.is_empty() {
+            out.ignored.push(
+                json!({"file": name, "reason": "confirms another ceremony than this node's",
+                "differences": diff, "platform_chain_id": body["platform_chain_id"],
+                "signers": list.iter().filter_map(|s| s["producer"].as_str()).collect::<Vec<_>>()}),
+            );
+            continue;
         }
-        for s in list {
-            let producer = s.get("producer").and_then(|v| v.as_str()).unwrap_or("");
-            let key = s.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            if producer.is_empty()
-                || key.is_empty()
-                || s.get("signature").and_then(|v| v.as_str()).is_none()
+        let entries = list.iter().map(|s| (name.clone(), s.clone()));
+        match groups.iter_mut().find(|(b, _)| *b == body) {
+            Some((_, sigs)) => sigs.extend(entries),
+            None => groups.push((body, entries.collect())),
+        }
+    }
+    // Deduplicate inside each group: a producer or key counts once, the first one (file-name order) wins.
+    let mut deduped: Vec<(Value, Vec<(String, Value)>)> = vec![];
+    for (body, sigs) in groups {
+        let mut kept: Vec<(String, Value)> = vec![];
+        for (file, s) in sigs {
+            let (p, k) = (s["producer"].as_str(), s["key"].as_str());
+            if let Some((first, _)) = kept
+                .iter()
+                .find(|(_, x)| x["producer"].as_str() == p || x["key"].as_str() == k)
             {
-                return Err(format!(
-                    "{name}: a signature entry without producer, key or signature: {s}"
-                ));
+                out.ignored.push(json!({"file": file, "reason": format!(
+                    "duplicate: producer {} (key {}) already counted from {first}", p.unwrap_or(""), k.unwrap_or(""))}));
+                continue;
             }
-            if let Some((other, _)) = sigs.iter().find(|(_, x)| {
-                x.get("producer").and_then(|v| v.as_str()) == Some(producer)
-                    || x.get("key").and_then(|v| v.as_str()) == Some(key)
-            }) {
-                return Err(format!(
-                    "duplicate confirmation: producer {producer} (key {key}) signs in {name} and again in {other}; \
-                     remove one by hand after finding out why"
-                ));
-            }
-            sigs.push((name.clone(), s.clone()));
+            kept.push((file, s));
         }
+        deduped.push((body, kept));
     }
-    let (_, body) = template.expect("at least one document");
-    let field = |k: &str| body.get(k).cloned().unwrap_or(Value::Null);
-    let mut wrong = vec![];
-    if let Some(h) = expect.halt_height {
-        if field("halt_height").as_u64() != Some(h) {
-            wrong.push(format!(
-                "halt_height {} (this node's H is {h})",
-                field("halt_height")
-            ));
-        }
-    }
-    if let Some(p) = expect.pause_height {
-        if field("pause_height").as_u64() != Some(p) {
-            wrong.push(format!(
-                "pause_height {} (the agreed P is {p})",
-                field("pause_height")
-            ));
-        }
-    }
-    for (k, want) in [
-        ("halt_block_id", &expect.halt_block_id),
-        ("pause_block_id", &expect.pause_block_id),
-        ("checkpoint_sha256", &expect.checkpoint_sha256),
-    ] {
-        if let Some(want) = want {
-            if !field(k)
-                .as_str()
-                .is_some_and(|v| v.eq_ignore_ascii_case(want))
-            {
-                wrong.push(format!("{k} {} (this node's own is {want})", field(k)));
-            }
-        }
-    }
-    if !wrong.is_empty() {
-        return Err(format!(
-            "the confirmations do not confirm this node's ceremony: {}",
-            wrong.join("; ")
-        ));
-    }
-    sigs.sort_by(|a, b| {
-        a.1.get("producer")
-            .and_then(|v| v.as_str())
-            .cmp(&b.1.get("producer").and_then(|v| v.as_str()))
-    });
-    let signers: Vec<String> = sigs
+    let best = deduped
         .iter()
-        .filter_map(|(_, s)| {
-            s.get("producer")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-        .collect();
-    let mut confirmation = body;
-    confirmation["signatures"] = Value::Array(sigs.into_iter().map(|(_, s)| s).collect());
-    Ok(MergedConfirmations {
-        quorum: quorum_met(signers.len(), total),
-        signers,
-        total,
-        confirmation,
-    })
+        .enumerate()
+        .max_by_key(|(i, (_, k))| (k.len(), std::cmp::Reverse(*i)))
+        .map(|(i, _)| i);
+    for (i, (body, kept)) in deduped.iter().enumerate() {
+        if Some(i) == best {
+            continue;
+        }
+        for (file, _) in kept {
+            out.ignored.push(json!({"file": file, "reason": "another body that also passes this node's checks (a smaller group)",
+                "body": body}));
+        }
+    }
+    if let Some(i) = best {
+        let (body, mut kept) = deduped.swap_remove(i);
+        kept.sort_by(|a, b| a.1["producer"].as_str().cmp(&b.1["producer"].as_str()));
+        let signers: Vec<String> = kept
+            .iter()
+            .filter_map(|(_, s)| s["producer"].as_str().map(str::to_string))
+            .collect();
+        let mut confirmation = body;
+        confirmation["signatures"] = Value::Array(kept.into_iter().map(|(_, s)| s).collect());
+        out.merged = Some(MergedConfirmations {
+            quorum: quorum_met(signers.len(), total),
+            signers,
+            total,
+            confirmation,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -746,32 +937,90 @@ mod tests {
         assert!(check_stop_height(0, 10, 1).is_err());
     }
 
+    fn decl() -> DeclarationExpect {
+        DeclarationExpect {
+            h: 120,
+            source_chain_id: "ab".repeat(32),
+            declaration_digest: "dd".repeat(32),
+            schedule_version: 7,
+        }
+    }
+
+    fn row(finalized: Value) -> Value {
+        json!({"h": 120, "source_chain_id": "AB".repeat(32), "schedule_version": 7,
+            "declaration_digest": "dd".repeat(32), "finalized": finalized, "init_time": "1"})
+    }
+
     #[test]
-    fn declaration_must_be_finalized_for_this_h() {
+    fn declaration_must_be_finalized_for_exactly_this_ceremony() {
+        assert_eq!(declaration_problem(&[row(json!(true))], &decl()), None);
+        assert_eq!(declaration_problem(&[row(json!(1))], &decl()), None);
+        let mut r = row(json!(1));
+        r["h"] = json!("120");
         assert_eq!(
-            declaration_problem(&[json!({"h": 120, "finalized": true})], 120),
-            None
+            declaration_problem(&[r], &decl()),
+            None,
+            "uint64 as a string"
         );
-        assert_eq!(
-            declaration_problem(&[json!({"h": "120", "finalized": 1})], 120),
-            None
-        );
-        assert!(
-            declaration_problem(&[json!({"h": 120, "finalized": 0})], 120)
-                .unwrap()
-                .contains("not finalized")
-        );
-        assert!(
-            declaration_problem(&[json!({"h": 119, "finalized": true})], 120)
-                .unwrap()
-                .contains("H = 119")
-        );
-        assert!(declaration_problem(&[], 120)
+        assert!(declaration_problem(&[row(json!(0))], &decl())
+            .unwrap()
+            .contains("not finalized"));
+        assert!(declaration_problem(&[], &decl())
             .unwrap()
             .contains("never initialized"));
-        assert!(declaration_problem(&[json!({"h": 120})], 120)
-            .unwrap()
-            .contains("finalized flag"));
+        // A finalized row of another ceremony is refused like an unfinalized one.
+        for (k, v, want) in [
+            ("h", json!(119), "H = 119"),
+            (
+                "declaration_digest",
+                json!("ee".repeat(32)),
+                "declaration_digest",
+            ),
+            ("source_chain_id", json!("cd".repeat(32)), "source_chain_id"),
+            ("schedule_version", json!(8), "schedule_version"),
+            ("finalized", Value::Null, "finalized flag"),
+        ] {
+            let mut r = row(json!(true));
+            r[k] = v;
+            let e = declaration_problem(&[r], &decl()).unwrap();
+            assert!(e.contains(want), "{k}: {e}");
+        }
+    }
+
+    #[test]
+    fn platform_ids_are_hex_as_the_voter_binds_them() {
+        use sha2::Digest;
+        let raw = [7u8; 32];
+        let mut cb58 = raw.to_vec();
+        cb58.extend_from_slice(&sha2::Sha256::digest(raw)[28..]);
+        let cb58 = bs58::encode(&cb58).into_string();
+        assert_eq!(platform_id_hex(&cb58).unwrap(), "07".repeat(32));
+        assert_eq!(
+            platform_id_hex(&bs58::encode(raw).into_string()).unwrap(),
+            "07".repeat(32)
+        );
+        assert_eq!(platform_id_hex(&"0A".repeat(32)).unwrap(), "0a".repeat(32));
+        let mut bad = bs58::decode(&cb58).into_vec().unwrap();
+        bad[35] ^= 1;
+        assert!(platform_id_hex(&bs58::encode(bad).into_string())
+            .unwrap_err()
+            .contains("checksum"));
+        assert!(platform_id_hex("0OIl").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("voter.json");
+        std::fs::write(&p, r#"{"confirmation":{"out_file":"c.json"}}"#).unwrap();
+        assert!(write_voter_platform(&p, &"07".repeat(32)).unwrap());
+        assert!(
+            !write_voter_platform(&p, &"07".repeat(32)).unwrap(),
+            "idempotent"
+        );
+        assert!(
+            write_voter_platform(&p, &cb58).is_err(),
+            "only hex is written"
+        );
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["confirmation"]["platform_chain_id"], "07".repeat(32));
+        assert_eq!(v["confirmation"]["out_file"], "c.json");
     }
 
     #[test]
@@ -892,9 +1141,31 @@ mod tests {
         );
         let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
         assert_eq!(
-            (t.done, t.fetched),
-            (true, 0),
-            "an idempotent re-run fetches nothing"
+            (t.done, t.fetched, t.settled),
+            (true, 0, false),
+            "an idempotent re-run fetches nothing; P is not irreversible yet (LIB 98)"
+        );
+        c.head.set(115);
+        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
+        assert!(t.done && t.settled, "LIB 105 >= P: settled {t:?}");
+    }
+
+    #[test]
+    fn capture_keeps_watching_until_p_is_irreversible_and_refetches_a_late_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Chain::new(106, 10);
+        assert!(capture_tick(&c, dir.path(), 100, 105).unwrap().done);
+        // After the capture finished, a micro-fork replaces 104 and 105 (still reversible: LIB 96).
+        c.tag.borrow_mut().insert(104, "bb");
+        c.tag.borrow_mut().insert(105, "bb");
+        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
+        assert!(!t.done && !block_path(dir.path(), 104).exists(), "{t:?}");
+        assert_eq!(t.through, Some(103));
+        let t = capture_tick(&c, dir.path(), 100, 105).unwrap();
+        assert!(t.done && !t.settled);
+        assert_eq!(
+            check_capture(dir.path(), 100, 105).unwrap().p_block_id,
+            id(105, "bb")
         );
     }
 
@@ -977,16 +1248,27 @@ mod tests {
             halt_block_id: Some(id(120, "aa")),
             pause_block_id: Some(id(180, "aa")),
             checkpoint_sha256: Some("c".repeat(64)),
+            declaration_digest: Some("d".repeat(64)),
+            new_chain_id: Some("e".repeat(64)),
+            platform_chain_id: Some("F".repeat(64)),
         }
     }
 
+    fn file(name: &str, v: Value) -> (String, Result<Value, String>) {
+        (name.to_string(), Ok(v))
+    }
+
     #[test]
-    fn merge_counts_against_a_strict_two_thirds_quorum() {
+    fn collect_counts_against_a_strict_two_thirds_quorum() {
         assert!(quorum_met(15, 21) && !quorum_met(14, 21) && !quorum_met(2, 3) && quorum_met(3, 4));
-        let docs: Vec<(String, Value)> = (0..15)
+        assert_eq!(
+            [1, 2, 3, 4, 5, 7, 21].map(quorum_needed),
+            [1, 2, 3, 3, 4, 5, 15]
+        );
+        let docs: Vec<_> = (0..15)
             .map(|i| {
-                (
-                    format!("c{i:02}.json"),
+                file(
+                    &format!("c{i:02}.json"),
                     conf(
                         &format!("bp{i:02}"),
                         &format!("PUB_K1_{i}"),
@@ -995,61 +1277,94 @@ mod tests {
                 )
             })
             .collect();
-        let m = merge_confirmations(&docs, 21, &expect()).unwrap();
-        assert!(m.quorum);
+        let c = collect_confirmations(&docs, 21, &expect());
+        let m = c.merged.clone().unwrap();
+        assert!(m.quorum && c.ignored.is_empty() && c.pending.is_empty());
         assert_eq!(m.signers.len(), 15);
         assert_eq!(m.confirmation["signatures"].as_array().unwrap().len(), 15);
         assert_eq!(m.confirmation["halt_height"], 120);
-        assert_eq!(m.summary()["needed"], 15);
-        let m = merge_confirmations(&docs[..14], 21, &expect()).unwrap();
-        assert!(!m.quorum, "14 of 21 is not a quorum");
+        assert_eq!(c.summary(21)["needed"], 15);
+        assert!(
+            !collect_confirmations(&docs[..14], 21, &expect())
+                .merged
+                .unwrap()
+                .quorum
+        );
+        assert!(expect().skipped().is_empty());
+        assert_eq!(
+            ConfirmationExpect {
+                halt_height: Some(1),
+                ..Default::default()
+            }
+            .skipped()
+            .len(),
+            7
+        );
     }
 
     #[test]
-    fn merge_refuses_duplicates_other_bodies_and_foreign_checkpoints() {
+    fn one_bad_file_never_vetoes_the_rest() {
         let c = "c".repeat(64);
-        let dup = vec![
-            ("a.json".to_string(), conf("bpa", "PUB_K1_a", &c)),
-            ("b.json".to_string(), conf("bpa", "PUB_K1_a", &c)),
+        let mut other_p = conf("bpx", "PUB_K1_x", &c);
+        other_p["pause_height"] = json!(181);
+        let mut other_platform = conf("bpy", "PUB_K1_y", &c);
+        other_platform["platform_chain_id"] = json!("0".repeat(64));
+        let docs = vec![
+            file("a.json", conf("bpa", "PUB_K1_a", &c)),
+            file("b.json", conf("bpb", "PUB_K1_b", &c)),
+            file("b2.json", conf("bpb", "PUB_K1_b", &c)), // duplicate producer + key: the first counts
+            file("c.json", conf("bpc", "PUB_K1_a", &c)),  // same key as bpa: a duplicate
+            file("d.json", conf("bpd", "PUB_K1_d", &"9".repeat(64))), // another checkpoint
+            file("e.json", other_p),
+            file("f.json", other_platform),
+            file("g.json", json!({"signatures": "nope"})),
+            file("h.json", json!([1, 2])),
+            (
+                "i.json".to_string(),
+                Err("not (yet) valid JSON: EOF".to_string()),
+            ),
+            file("j.json", conf("bpj", "PUB_K1_j", &c)),
         ];
-        let e = merge_confirmations(&dup, 21, &expect()).unwrap_err();
-        assert!(
-            e.contains("duplicate confirmation") && e.contains("bpa"),
-            "{e}"
+        let got = collect_confirmations(&docs, 4, &expect());
+        let m = got.merged.clone().unwrap();
+        assert_eq!(m.signers, ["bpa", "bpb", "bpj"]);
+        assert!(m.quorum, "3 of 4");
+        let reasons: Vec<String> = got.ignored.iter().map(|i| i.to_string()).collect();
+        assert_eq!(got.ignored.len(), 7, "{reasons:#?}");
+        let has =
+            |file: &str, what: &str| reasons.iter().any(|r| r.contains(file) && r.contains(what));
+        assert!(has("b2.json", "duplicate"));
+        assert!(has("c.json", "duplicate"));
+        assert!(has("d.json", "checkpoint_sha256"));
+        assert!(has("e.json", "pause_height"));
+        assert!(has("f.json", "platform_chain_id"));
+        assert!(has("g.json", "malformed") && has("h.json", "malformed"));
+        assert_eq!(
+            got.pending,
+            [(
+                "i.json".to_string(),
+                "not (yet) valid JSON: EOF".to_string()
+            )]
         );
-        let same_key = vec![
-            ("a.json".to_string(), conf("bpa", "PUB_K1_a", &c)),
-            ("b.json".to_string(), conf("bpb", "PUB_K1_a", &c)),
+        assert_eq!(got.other_platform_ids(&"F".repeat(64)), ["0".repeat(64)]);
+    }
+
+    #[test]
+    fn the_largest_matching_body_is_used_when_unchecked_fields_differ() {
+        let c = "c".repeat(64);
+        let mut loose = expect();
+        loose.new_chain_id = None;
+        let mut odd = conf("bpz", "PUB_K1_z", &c);
+        odd["new_chain_id"] = json!("1".repeat(64));
+        let docs = vec![
+            file("a.json", conf("bpa", "PUB_K1_a", &c)),
+            file("b.json", conf("bpb", "PUB_K1_b", &c)),
+            file("z.json", odd),
         ];
-        assert!(merge_confirmations(&same_key, 21, &expect())
-            .unwrap_err()
-            .contains("duplicate"));
-        let mut other = conf("bpb", "PUB_K1_b", &c);
-        other["pause_height"] = json!(181);
-        let e = merge_confirmations(
-            &[
-                ("a.json".into(), conf("bpa", "PUB_K1_a", &c)),
-                ("b.json".into(), other),
-            ],
-            21,
-            &expect(),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains("different body") && e.contains("pause_height"),
-            "{e}"
-        );
-        let e = merge_confirmations(
-            &[("a.json".into(), conf("bpa", "PUB_K1_a", &"9".repeat(64)))],
-            21,
-            &expect(),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains("checkpoint_sha256") && e.contains("this node's own"),
-            "{e}"
-        );
-        assert!(merge_confirmations(&[], 21, &expect()).is_err());
+        let got = collect_confirmations(&docs, 4, &loose);
+        assert_eq!(got.merged.unwrap().signers, ["bpa", "bpb"]);
+        assert!(got.ignored[0].to_string().contains("smaller group"));
+        assert!(collect_confirmations(&[], 4, &expect()).merged.is_none());
     }
 
     #[test]
@@ -1058,11 +1373,18 @@ mod tests {
         std::fs::write(dir.path().join("b.json"), "{\"x\":2}").unwrap();
         std::fs::write(dir.path().join("a.json"), "{\"x\":1}").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "ignored").unwrap();
+        std::fs::write(dir.path().join(".c.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("d.json"), "{\"x\":").unwrap();
         let docs = ConfirmationSource::FileDrop(dir.path().to_path_buf())
             .read()
             .unwrap();
-        assert_eq!(docs.len(), 2);
-        assert!(docs[0].0.ends_with("a.json") && docs[1].1["x"] == 2);
+        assert_eq!(docs.len(), 3, "a, b, d (not the dot file, not the .txt)");
+        assert!(docs[0].0.ends_with("a.json") && docs[1].1.as_ref().unwrap()["x"] == 2);
+        assert!(docs[2]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .contains("not (yet) valid JSON"));
         let missing = ConfirmationSource::FileDrop(dir.path().join("nope"))
             .read()
             .unwrap();

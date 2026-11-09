@@ -359,7 +359,8 @@ detached: `setsid pulse-cutover halt-capture --config ... >/var/log/halt-capture
 
 It polls the source API (source.rpc_url, or --rpc) and writes block-<n>.json and block-<n>.state.json for H..P into
 halt_ceremony.capture_dir, atomically. Resumable: pairs already captured and linked are kept; a block replaced by a
-micro-fork is fetched again. It ends when every pair H..P is captured and the completeness check passes (exit 0), or
+micro-fork is fetched again, also after P is captured: it keeps re-reading the reversible blocks until P is
+irreversible. It ends when every pair H..P is captured, P is irreversible and the completeness check passes (exit 0), or
 when a missing pair's block is already irreversible (exit 1: the capture is lost for this H; the round cannot boot).
 --host-header sets the Host header nodeos validates (e.g. 0.0.0.0:8888 for a port-mapped container).
 
@@ -367,19 +368,22 @@ when a missing pair's block is already irreversible (exit 1: the capture is lost
 empty) and prints the report. Read-only on the chain; writes only the capture directory.";
 
 const HELP_HALT_CONFIRMATIONS: &str = "\
-pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE]
+pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE] [--new-chain-id HEX]
 
 The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). Merges single-signature confirmation files (what each
 producer's voter writes to its confirmation.out_file) into the one document upstream's xpr_attach_source_block takes
 as --confirmation. The agent's manifest step does the same from halt_ceremony.confirmations_dir; this command is the
 manual step and a check before H+J.
 
-Reads every *.json in --from (default halt_ceremony.confirmations_dir), or one file. Refuses (exit 1): a producer or
-key that signs twice (in one file or across files), files that confirm different bodies, and confirmations of
-another H, P, block H or P id, or checkpoint than this node's own (from its journal and capture, when known).
-Signatures are not verified here: the upstream attach and verify tools recover each one. Prints the count against the
-quorum (strictly more than two thirds of halt_ceremony.committee_size). Exit 0 = merged with a quorum, 3 = merged but
-short of the quorum (still written). Writes only --out (default: stdout).
+Reads every *.json in --from (default halt_ceremony.confirmations_dir; names starting with `.` are skipped), or one
+file. Tolerant, like the agent's manifest step: a file that cannot be read or parsed yet is listed and skipped; a
+malformed file, a confirmation of another ceremony (another H, P, block id, checkpoint, declaration digest, successor or
+platform id than this node's own) and a second signature from a producer or key already counted are listed as ignored
+and never counted. Checks it cannot make (this node does not know the value yet: no journal, no capture, no
+--new-chain-id) are printed as NOT checked. Signatures are not verified here: the upstream attach and verify tools
+recover each one. Prints the count against the quorum (strictly more than two thirds of halt_ceremony.committee_size).
+Exit 0 = merged with a quorum, 3 = short of the quorum (still written when anything matched). Writes only --out
+(default: stdout).
 
 A network coordinator source (the voter's coordinator_url endpoints) is NOT implemented: drop the files by hand.";
 
@@ -967,7 +971,9 @@ fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
                     );
                     last = t.through;
                 }
-                if t.done {
+                // Done only once P is irreversible: until then a micro-fork can still replace a captured block, and the
+                // next pass re-reads the reversible ones and fetches a replaced pair again.
+                if t.settled {
                     let r = pulse_cutover::halt::check_capture(&dir, h, p)?;
                     report(&r);
                     return Ok(());
@@ -993,9 +999,10 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
     let from = arg(args, "--from")
         .map(PathBuf::from)
         .unwrap_or_else(|| hc.confirmations_dir.clone());
-    let docs = pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read()?;
-    // What this node knows of its own ceremony: H and P from the config; the cut block id and its own checkpoint from
-    // its journal; P's block id from a complete capture. Never from the files being merged.
+    let files = pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read()?;
+    // What this node knows of its own ceremony: H, P and the declaration digest from the config; the cut block id, its
+    // own checkpoint and blockchain id from its journal; P's block id from a complete capture; the successor id from
+    // --new-chain-id. Never from the files being merged. Unknown ones are listed as skipped.
     let rec = Journal::replay(&cfg.journal_path).unwrap_or_default();
     let capture = pulse_cutover::halt::check_capture(&hc.capture_dir, h, p).ok();
     let expect = pulse_cutover::halt::ConfirmationExpect {
@@ -1004,9 +1011,34 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
         halt_block_id: rec.cut_block_id.clone(),
         pause_block_id: capture.map(|c| c.p_block_id),
         checkpoint_sha256: rec.checkpoint_sha256.clone(),
+        declaration_digest: hc.declaration_digest.clone(),
+        new_chain_id: arg(args, "--new-chain-id"),
+        platform_chain_id: rec
+            .target_blockchain_id
+            .as_deref()
+            .and_then(|b| pulse_cutover::halt::platform_id_hex(b).ok()),
     };
-    let merged = pulse_cutover::halt::merge_confirmations(&docs, hc.committee_size, &expect)
-        .map_err(|e| format!("{e} (from {})", from.display()))?;
+    let skipped = expect.skipped();
+    if !skipped.is_empty() {
+        eprintln!(
+            "halt-confirmations: NOT checked (unknown to this node yet): {}",
+            skipped.join(", ")
+        );
+    }
+    let c = pulse_cutover::halt::collect_confirmations(&files, hc.committee_size, &expect);
+    for i in &c.ignored {
+        eprintln!("halt-confirmations: ignored: {i}");
+    }
+    for (f, e) in &c.pending {
+        eprintln!("halt-confirmations: not readable yet (retry): {f}: {e}");
+    }
+    let Some(merged) = c.merged else {
+        eprintln!(
+            "halt-confirmations: no confirmation of this node's ceremony in {}",
+            from.display()
+        );
+        std::process::exit(3);
+    };
     let text =
         serde_json::to_string_pretty(&merged.confirmation).map_err(|e| e.to_string())? + "\n";
     match arg(args, "--out") {
@@ -1017,7 +1049,7 @@ fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
         "halt-confirmations: {} of {} signed ({} needed for the quorum){}: {}",
         merged.signers.len(),
         merged.total,
-        merged.total * 2 / 3 + 1,
+        pulse_cutover::halt::quorum_needed(merged.total),
         if merged.quorum {
             ""
         } else {
