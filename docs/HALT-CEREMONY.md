@@ -12,9 +12,12 @@ the agent cooperates with the upstream halt ceremony instead of running its own 
 | who pauses the producer | the agent, once the H snapshot lands | the producer's **voter** (upstream `xpr_cutover_voter`), at the agreed stop height **P > H** |
 | what the agent waits for | quiescence after its own pause | head ≥ P, producer paused, head still (bounded by `pause_timeout_secs`) |
 | emptiness audit | H+1 … paused head | the same range: H+1 … the actual paused head (not only P) |
-| conversion | `xpr_import_check <log> <arena> <checkpoint> <sidecar>` | the same plus `--leap-snapshot <the H snapshot>` |
+| conversion | `xpr_import_check <log> <arena> <checkpoint> <sidecar>` | the same plus `--leap-snapshot <the H snapshot>` (the readiness drill too) |
 | chain config | `migration_checkpoint`, `migration_manifest` | plus `migration_local_checkpoint_sha256` = this node's own checkpoint sha256 |
 | boot manifest | checkpoint manifest + the packed cut block | replaced, before ignition, by the manifest the upstream tools build with the halt pair |
+
+The converter on the upstream halt ceremony branch refuses to write a checkpoint without `--leap-snapshot`, so its
+tools work only in this mode; the default mode keeps today's invocation for the released tools.
 
 Mode requirements (refused at config load otherwise): `mode = "producer"`, `freeze_strategy = "schedule_at_h"`,
 `import_backend = "upstream"`, and no `derive_h_at_arm`.

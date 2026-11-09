@@ -1717,7 +1717,8 @@ fn drive<O: ChainOps>(
         h,
         &id_h,
         &chain_id,
-        false,
+        // The halt ceremony's converter refuses a checkpoint without the Leap snapshot: rehearse the same invocation.
+        cfg.halt_ceremony.is_some(),
         |v| blobs.push(v),
         |_| cancel.exists(),
     );
