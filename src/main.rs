@@ -35,6 +35,10 @@ read-only, safe anywhere (including production):
   drill           readiness drill: snapshot the LIVE chain at an agreed H (no freeze, no pause),
                   convert it, report the evidence; never creates or ignites anything (heavy;
                   --cancel stops a running one)
+  halt-capture    halt ceremony: capture blocks + header states H..P while still reversible (reads the
+                  source API, writes only [halt_ceremony] capture_dir; --check: completeness only)
+  halt-confirmations  halt ceremony: merge single-signature confirmation files, refuse duplicates,
+                  count them against the quorum (writes only --out)
 
 mutating (normally driven by install.sh / cutover.sh):
   run             run the ceremony to LIVE (exit 0), ABORTED or HALTED (exit 1)
@@ -344,6 +348,41 @@ EXAMPLES
   pulse-cutover join --config /var/lib/pulse-cutover/ceremony-ev-42.toml --event ev-42
   pulse-cutover join --config /var/lib/pulse-cutover/ceremony-ev-42.toml --event ev-42 --reverify";
 
+const HELP_HALT_CAPTURE: &str = "\
+pulse-cutover halt-capture --config ceremony.toml [--rpc URL] [--host-header HOST] [--timeout-secs N]
+pulse-cutover halt-capture --config ceremony.toml --check
+
+The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). The upstream restore gate needs H's block and header
+state and every (block, header state) pair H+1..P. nodeos serves a header state only while its block is still
+reversible, so the capture must run from before H until P: start it with the agent (e.g. from the on_freeze hook,
+detached: `setsid pulse-cutover halt-capture --config ... >/var/log/halt-capture.log 2>&1 &`).
+
+It polls the source API (source.rpc_url, or --rpc) and writes block-<n>.json and block-<n>.state.json for H..P into
+halt_ceremony.capture_dir, atomically. Resumable: pairs already captured and linked are kept; a block replaced by a
+micro-fork is fetched again. It ends when every pair H..P is captured and the completeness check passes (exit 0), or
+when a missing pair's block is already irreversible (exit 1: the capture is lost for this H; the round cannot boot).
+--host-header sets the Host header nodeos validates (e.g. 0.0.0.0:8888 for a port-mapped container).
+
+--check runs only the completeness check (every pair present, each header state for its block, H+1..P linked and
+empty) and prints the report. Read-only on the chain; writes only the capture directory.";
+
+const HELP_HALT_CONFIRMATIONS: &str = "\
+pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE]
+
+The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). Merges single-signature confirmation files (what each
+producer's voter writes to its confirmation.out_file) into the one document upstream's xpr_attach_source_block takes
+as --confirmation. The agent's manifest step does the same from halt_ceremony.confirmations_dir; this command is the
+manual step and a check before H+J.
+
+Reads every *.json in --from (default halt_ceremony.confirmations_dir), or one file. Refuses (exit 1): a producer or
+key that signs twice (in one file or across files), files that confirm different bodies, and confirmations of
+another H, P, block H or P id, or checkpoint than this node's own (from its journal and capture, when known).
+Signatures are not verified here: the upstream attach and verify tools recover each one. Prints the count against the
+quorum (strictly more than two thirds of halt_ceremony.committee_size). Exit 0 = merged with a quorum, 3 = merged but
+short of the quorum (still written). Writes only --out (default: stdout).
+
+A network coordinator source (the voter's coordinator_url endpoints) is NOT implemented: drop the files by hand.";
+
 fn help_for(cmd: &str) -> Option<&'static str> {
     match cmd {
         "run" => Some(HELP_RUN),
@@ -359,6 +398,8 @@ fn help_for(cmd: &str) -> Option<&'static str> {
         "rollback" => Some(HELP_ROLLBACK),
         "join" => Some(HELP_JOIN),
         "drill" => Some(HELP_DRILL),
+        "halt-capture" => Some(HELP_HALT_CAPTURE),
+        "halt-confirmations" => Some(HELP_HALT_CONFIRMATIONS),
         _ => None,
     }
 }
@@ -415,6 +456,8 @@ fn main() {
         "rollback" => cmd_rollback(&args),
         "join" => cmd_join(&args),
         "drill" => cmd_drill(&args),
+        "halt-capture" => cmd_halt_capture(&args),
+        "halt-confirmations" => cmd_halt_confirmations(&args),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -861,6 +904,130 @@ fn cancel_rollback_intent(cfg: &Config, understood: bool) -> Result<(), String> 
         serde_json::json!({"rollback_intent_cancelled": true, "cancelled_by": by}),
     )?;
     println!("rollback intent cancelled (journaled, by {by}); `run` may continue from state {st}");
+    Ok(())
+}
+
+/// The `[halt_ceremony]` section and the agreed H and P, or a usage error.
+fn halt_params(cfg: &Config) -> Result<(&pulse_cutover::config::HaltCeremony, u64, u64), String> {
+    let hc = cfg
+        .halt_ceremony
+        .as_ref()
+        .ok_or("this config has no [halt_ceremony] section")?;
+    let (h, p) = (cfg.ceremony.freeze_height, hc.stop_height);
+    pulse_cutover::halt::check_stop_height(h, p, hc.min_stop_window_blocks)
+        .map_err(|e| format!("H and P are not both known in this config: {e}"))?;
+    Ok((hc, h, p))
+}
+
+fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
+    let cfg = load_config(args)?;
+    let (hc, h, p) = halt_params(&cfg)?;
+    let dir = hc.capture_dir.clone();
+    let report = |r: &pulse_cutover::halt::CaptureReport| {
+        println!(
+            "{}",
+            serde_json::json!({"complete": true, "h": r.h, "p": r.p, "pairs": r.pairs,
+                "h_block_id": r.h_block_id, "p_block_id": r.p_block_id, "capture_dir": dir})
+        )
+    };
+    if flag(args, "--check") {
+        return match pulse_cutover::halt::check_capture(&dir, h, p) {
+            Ok(r) => {
+                report(&r);
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "capture of H={h}..P={p} in {} is not complete: {e}",
+                dir.display()
+            )),
+        };
+    }
+    let rpc = arg(args, "--rpc").unwrap_or_else(|| cfg.source.rpc_url.clone());
+    let src = pulse_cutover::halt::HttpPairSource::new(&rpc, arg(args, "--host-header"));
+    let timeout_ms = arg(args, "--timeout-secs")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("--timeout-secs {v} is not a number"))
+        })
+        .transpose()?
+        .map(|s| s * 1000);
+    let started = std::time::Instant::now();
+    let mut last: Option<u64> = None;
+    loop {
+        match pulse_cutover::halt::capture_tick(&src, &dir, h, p) {
+            Ok(t) => {
+                if t.through != last {
+                    eprintln!(
+                        "halt-capture: head {} lib {}: pairs captured through {} (H={h}, P={p})",
+                        t.head,
+                        t.lib,
+                        t.through
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "none yet".into())
+                    );
+                    last = t.through;
+                }
+                if t.done {
+                    let r = pulse_cutover::halt::check_capture(&dir, h, p)?;
+                    report(&r);
+                    return Ok(());
+                }
+            }
+            Err(e) if e.starts_with("capture lost") => return Err(e),
+            Err(e) => eprintln!("halt-capture: {e} (retrying)"),
+        }
+        if timeout_ms.is_some_and(|t| started.elapsed().as_millis() as u64 > t) {
+            return Err(format!(
+                "halt-capture: P={p} not captured before --timeout-secs"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            cfg.poll_ms.clamp(100, 1000),
+        ));
+    }
+}
+
+fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
+    let cfg = load_config(args)?;
+    let (hc, h, p) = halt_params(&cfg)?;
+    let from = arg(args, "--from")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hc.confirmations_dir.clone());
+    let docs = pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read()?;
+    // What this node knows of its own ceremony: H and P from the config; the cut block id and its own checkpoint from
+    // its journal; P's block id from a complete capture. Never from the files being merged.
+    let rec = Journal::replay(&cfg.journal_path).unwrap_or_default();
+    let capture = pulse_cutover::halt::check_capture(&hc.capture_dir, h, p).ok();
+    let expect = pulse_cutover::halt::ConfirmationExpect {
+        halt_height: Some(h),
+        pause_height: Some(p),
+        halt_block_id: rec.cut_block_id.clone(),
+        pause_block_id: capture.map(|c| c.p_block_id),
+        checkpoint_sha256: rec.checkpoint_sha256.clone(),
+    };
+    let merged = pulse_cutover::halt::merge_confirmations(&docs, hc.committee_size, &expect)
+        .map_err(|e| format!("{e} (from {})", from.display()))?;
+    let text =
+        serde_json::to_string_pretty(&merged.confirmation).map_err(|e| e.to_string())? + "\n";
+    match arg(args, "--out") {
+        Some(out) => std::fs::write(&out, text).map_err(|e| format!("write {out}: {e}"))?,
+        None => print!("{text}"),
+    }
+    eprintln!(
+        "halt-confirmations: {} of {} signed ({} needed for the quorum){}: {}",
+        merged.signers.len(),
+        merged.total,
+        merged.total * 2 / 3 + 1,
+        if merged.quorum {
+            ""
+        } else {
+            " — NO QUORUM YET"
+        },
+        merged.signers.join(", ")
+    );
+    if !merged.quorum {
+        std::process::exit(3);
+    }
     Ok(())
 }
 
