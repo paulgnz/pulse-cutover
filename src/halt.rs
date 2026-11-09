@@ -695,6 +695,41 @@ pub fn check_capture(dir: &Path, h: u64, p: u64) -> Result<CaptureReport, String
     })
 }
 
+/// Every placeholder the agent fills in for `manifest_cmds`.
+pub const MANIFEST_PLACEHOLDERS: &[&str] = &[
+    "checkpoint_manifest",
+    "checkpoint",
+    "manifest_out",
+    "genesis",
+    "chain_config",
+    "block_h",
+    "halt_state",
+    "post_pairs",
+    "confirmation",
+    "fragment",
+    "declaration",
+    "sidecar",
+    "h",
+    "p",
+    "decl_from",
+    "decl_to",
+    "singleton_block",
+    "max_declaration_lag",
+    "max_confirmation_lag",
+    "schedule_version",
+    "source_rpc",
+    "contract",
+    "blockchain_id",
+    "platform_chain_id",
+    "capture_dir",
+];
+
+/// The `{name}` placeholders a template uses (names of lowercase letters and `_`), in order.
+pub fn template_placeholders(t: &str) -> Vec<String> {
+    let re = regex::Regex::new(r"\{([a-z_]+)\}").expect("static regex");
+    re.captures_iter(t).map(|c| c[1].to_string()).collect()
+}
+
 /// POSIX shell quoting for a path inside a command template.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))

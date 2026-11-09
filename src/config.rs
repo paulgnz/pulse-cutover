@@ -778,7 +778,9 @@ pub struct HaltCeremony {
     /// Exits 0 once the voter runs with the values just written (e.g. the unit is active and started after the config
     /// file changed). Polled after every voter restart until `voter_check_timeout_secs`; a failure stops the ceremony
     /// (before chain creation: STRANDED; after it: HALTED). Placeholders: {voter_config}, {checkpoint_sha256},
-    /// {migration_genesis}, {platform_chain_id}. Required by the production profile and by `voter_manual_restart`.
+    /// {migration_genesis}, {platform_chain_id}, {phase} (`checkpoint` after the first feed, `platform` after the
+    /// second). Required by the production profile and by `voter_manual_restart`. After the second feed the agent also
+    /// waits for the voter's `confirmation.out_file` to hold its confirmation (running is not signing).
     #[serde(default)]
     pub voter_check_cmd: Option<String>,
     #[serde(default = "default_voter_check_timeout")]
@@ -810,6 +812,15 @@ pub struct HaltCeremony {
     /// migration genesis: upstream `xpr_halt_ceremony chain-id --genesis {genesis}`. Its last 64-hex output line counts.
     #[serde(default)]
     pub successor_id_cmd: Option<String>,
+    /// K: how many blocks before H the declaration votes may land (`{max_declaration_lag}`, and the vote scan's window
+    /// `{decl_from}` = H - K). At least H minus the block of the contract's `init`. Required when a manifest command uses
+    /// it.
+    #[serde(default)]
+    pub declaration_window_blocks: Option<u64>,
+    /// J: how many blocks after H a recorded confirmation inclusion may land (`{max_confirmation_lag}`). At least P - H.
+    /// Required when a manifest command uses it.
+    #[serde(default)]
+    pub confirmation_lag_blocks: Option<u64>,
     /// The commands that build the boot manifest with the halt pair, run in order after chain creation and before
     /// ignition (upstream order: `xpr_scan_contract_votes`, `xpr_attach_source_block`, `xpr_verify_manifest`). Each
     /// must succeed; any failure stops the agent before ignition (it halts: chain creation has happened). The result
@@ -1449,6 +1460,54 @@ impl Config {
             return Err("halt_ceremony.successor_id_cmd is required: the confirmations' successor chain id must be \
                         computed from this node's own genesis (xpr_halt_ceremony chain-id --genesis {genesis})"
                 .into());
+        }
+        // Every placeholder in a manifest command must be one the agent fills in (nothing left for per-host editing),
+        // and the ones that need K or J need those keys.
+        for t in &hc.manifest_cmds {
+            for name in crate::halt::template_placeholders(t) {
+                if !crate::halt::MANIFEST_PLACEHOLDERS.contains(&name.as_str()) {
+                    return Err(format!(
+                        "halt_ceremony.manifest_cmds: unknown placeholder {{{name}}} (known: {})",
+                        crate::halt::MANIFEST_PLACEHOLDERS.join(", ")
+                    ));
+                }
+                if matches!(name.as_str(), "max_declaration_lag" | "decl_from")
+                    && hc.declaration_window_blocks.is_none()
+                {
+                    return Err(format!("halt_ceremony.manifest_cmds uses {{{name}}}: set halt_ceremony.declaration_window_blocks (K)"));
+                }
+                if name == "max_confirmation_lag" && hc.confirmation_lag_blocks.is_none() {
+                    return Err("halt_ceremony.manifest_cmds uses {max_confirmation_lag}: set halt_ceremony.confirmation_lag_blocks (J)".into());
+                }
+                if name == "schedule_version"
+                    && hc.schedule_version.is_none()
+                    && c.freeze_height > 0
+                {
+                    return Err("halt_ceremony.manifest_cmds uses {schedule_version}: it comes from the signed event".into());
+                }
+            }
+        }
+        if hc.declaration_window_blocks == Some(0) {
+            return Err("halt_ceremony.declaration_window_blocks (K) must be at least 1".into());
+        }
+        if let (Some(k), true) = (hc.declaration_window_blocks, c.freeze_height > 0) {
+            if k >= c.freeze_height {
+                return Err(format!(
+                    "halt_ceremony.declaration_window_blocks = {k} reaches below block 1 (H = {})",
+                    c.freeze_height
+                ));
+            }
+        }
+        if let (Some(j), true) = (
+            hc.confirmation_lag_blocks,
+            c.freeze_height > 0 && hc.stop_height > 0,
+        ) {
+            if j < hc.stop_height - c.freeze_height {
+                return Err(format!(
+                    "halt_ceremony.confirmation_lag_blocks = {j} is below P - H = {}",
+                    hc.stop_height - c.freeze_height
+                ));
+            }
         }
         if hc.capture_stable_polls == 0 {
             return Err("halt_ceremony.capture_stable_polls must be at least 1".into());

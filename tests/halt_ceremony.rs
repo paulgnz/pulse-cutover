@@ -127,6 +127,12 @@ struct World {
     stop_on_hold: Cell<bool>,
     /// Mutations in order: "lock:<list>", "hook:<cmd>", "pause", "resume", "crash", "restart".
     events: RefCell<Vec<String>>,
+    /// The voter runs but never signs (the upstream voter's unverifiable pause on Leap 5.0.3).
+    voter_never_signs: Cell<bool>,
+    /// Every halt ceremony command starts with a nodeos restart that drops the lock.
+    drop_lock_on_cmd: Cell<bool>,
+    /// A SIGTERM arrives while this command runs.
+    stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
     restart_after_creation: Cell<u32>,
     /// After chain creation, the N-th sleep rewrites this file with these contents (a confirmation finished writing).
@@ -170,6 +176,9 @@ impl World {
             events: RefCell::new(vec![]),
             fix_file: RefCell::new(None),
             restart_after_creation: Cell::new(0),
+            voter_never_signs: Cell::new(false),
+            drop_lock_on_cmd: Cell::new(false),
+            stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
             whitelist: RefCell::new(vec![]),
@@ -376,6 +385,42 @@ impl ChainOps for World {
     fn run_hook(&self, cmd: &str) -> Result<String, String> {
         self.hooks.borrow_mut().push(cmd.to_string());
         self.events.borrow_mut().push(format!("hook:{cmd}"));
+        let halt_cmd = [
+            "restart-voter",
+            "fake-voter-check",
+            "fake-chain-id",
+            "fake-scan",
+            "fake-attach",
+            "fake-verify",
+            "fake-create-chain",
+        ]
+        .iter()
+        .any(|c| cmd.contains(c));
+        if halt_cmd && self.drop_lock_on_cmd.get() && *self.whitelist.borrow() == sentinel() {
+            self.whitelist.borrow_mut().clear();
+            self.events.borrow_mut().push("restart".into());
+        }
+        if self
+            .stop_during_cmd
+            .borrow()
+            .is_some_and(|c| cmd.contains(c))
+        {
+            pulse_cutover::stop::request_for_this_thread();
+        }
+        // The voter: once restarted with a platform id it signs and writes its out_file (unless it cannot sign).
+        if cmd == "restart-voter" && !self.voter_never_signs.get() {
+            let v: Value = serde_json::from_str(
+                &std::fs::read_to_string(self.dir.join("voter.json")).unwrap(),
+            )
+            .unwrap();
+            if v["confirmation"]["platform_chain_id"].is_string() {
+                std::fs::write(
+                    self.dir.join("voter-out.json"),
+                    confirmation(self, "bp1").to_string(),
+                )
+                .unwrap();
+            }
+        }
         if cmd.contains("fake-") {
             return pulse_cutover::ops::run_shell(cmd);
         }
@@ -488,7 +533,14 @@ fn stage_tools(dir: &Path) {
     // verify the result. Each appends its name and arguments to manifest-cmds.log.
     write_script(
         &dir.join("fake-scan.sh"),
-        &format!("#!/bin/sh\nset -e\necho \"scan $*\" >> {d}/manifest-cmds.log\necho '{{\"votes\":3}}' > \"$1\"\n"),
+        &format!(
+            "#!/bin/sh\nset -e\necho \"scan $*\" >> {d}/manifest-cmds.log\n\
+             [ \"$2 $3 $4 $5 $6 $7\" = \"{} {} 100 200 7 {}\" ] || {{ echo \"window args: $*\" >&2; exit 6; }}\n\
+             echo '{{\"votes\":3}}' > \"$1\"\n",
+            H - 100,
+            H - 1,
+            H - 1
+        ),
     );
     write_script(
         &dir.join("fake-attach.sh"),
@@ -530,7 +582,7 @@ fn config(dir: &Path, halt_extra: &str) -> Config {
     std::fs::write(
         dir.join("voter.json"),
         json!({"producer": "bp1", "height": H, "pause_height": P,
-            "confirmation": {"out_file": "confirmation.json"}})
+            "confirmation": {"out_file": dir.join("voter-out.json").display().to_string()}})
         .to_string(),
     )
     .unwrap();
@@ -590,6 +642,8 @@ declaration_digest = "{DECL_DIGEST}"
 schedule_version = 7
 quiescence_min_ms = 50
 successor_id_cmd = "sh {d}/fake-chain-id.sh {{genesis}}"
+declaration_window_blocks = 100
+confirmation_lag_blocks = 200
 capture_dir = "{d}/capture"
 voter_config = "{d}/voter.json"
 voter_restart_cmd = "restart-voter"
@@ -599,7 +653,7 @@ confirmations_dir = "{d}/confirmations"
 committee_size = 4
 confirmations_timeout_secs = 30
 manifest_cmds = [
-  "sh {d}/fake-scan.sh {{fragment}}",
+  "sh {d}/fake-scan.sh {{fragment}} {{decl_from}} {{decl_to}} {{max_declaration_lag}} {{max_confirmation_lag}} {{schedule_version}} {{singleton_block}}",
   "sh {d}/fake-attach.sh {{checkpoint_manifest}} {{block_h}} {{manifest_out}} {{confirmation}} {{fragment}} {{post_pairs}}",
   "sh {d}/fake-verify.sh {{manifest_out}} {{checkpoint}} {{genesis}}",
 ]
@@ -811,9 +865,14 @@ fn halt_goes_live_on_the_voters_pause_without_ever_pausing_itself() {
             .to_string())
     );
     assert_eq!(
-        voter["confirmation"]["out_file"], "confirmation.json",
+        voter["confirmation"]["out_file"],
+        json!(dir.path().join("voter-out.json").display().to_string()),
         "other fields kept"
     );
+    // The second feed waited for the voter's signed confirmation.
+    assert!(std::fs::read_to_string(&cfg.journal_path)
+        .unwrap()
+        .contains("voter_signed"));
     // After chain creation: this node's own blockchain id, as the hex the voter binds; the voter restarted again.
     assert_eq!(voter["confirmation"]["platform_chain_id"], PLATFORM_HEX);
     assert_eq!(restarts(&w), 2);
@@ -1335,11 +1394,41 @@ fn halt_config_validation_and_production_problems() {
         .ensure_h_known()
         .unwrap_err()
         .contains("declaration_digest is not set"));
-    let no_v = load(text.replace("schedule_version = 7", "")).unwrap();
+    let no_v_text = text.replace("schedule_version = 7", "");
+    assert!(load(no_v_text.clone())
+        .unwrap_err()
+        .contains("uses {schedule_version}"));
+    let no_v = load(
+        no_v_text
+            .replace(" {{schedule_version}}", "")
+            .replace(" {schedule_version}", ""),
+    )
+    .unwrap();
     assert!(no_v
         .ensure_h_known()
         .unwrap_err()
         .contains("schedule_version is not set"));
+    // Every placeholder must be one the agent fills in; K and J are required where used, and J covers P - H.
+    assert!(
+        load(text.replace("{fragment} {decl_from}", "{fragment} {decl_fom}"))
+            .unwrap_err()
+            .contains("unknown placeholder {decl_fom}")
+    );
+    assert!(load(text.replace("declaration_window_blocks = 100", ""))
+        .unwrap_err()
+        .contains("declaration_window_blocks (K)"));
+    assert!(load(text.replace(
+        "confirmation_lag_blocks = 200",
+        "confirmation_lag_blocks = 59"
+    ))
+    .unwrap_err()
+    .contains("below P - H = 60"));
+    assert!(load(text.replace(
+        "declaration_window_blocks = 100",
+        "declaration_window_blocks = 120"
+    ))
+    .unwrap_err()
+    .contains("reaches below block 1"));
     assert!(load(text.replace(DECL_DIGEST, "xyz"))
         .unwrap_err()
         .contains("not 64 hex"));
@@ -1683,4 +1772,222 @@ fn halt_join_is_refused() {
     let e = m.join("e1").unwrap_err();
     assert!(e.contains("not supported with [halt_ceremony]"), "{e}");
     assert!(w.hooks.borrow().is_empty() && w.lock_log.borrow().is_empty());
+}
+
+#[test]
+fn halt_a_stop_during_a_manifest_command_lands_before_ignition_with_the_lock_held() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    *w.stop_during_cmd.borrow_mut() = Some("fake-scan");
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with(pulse_cutover::stop::STOPPED) && e.contains("NOTHING re-asserts"),
+        "{e}"
+    );
+    assert!(
+        !w.hooks.borrow().contains(&"IGNITE".to_string()),
+        "never ignited"
+    );
+    assert!(transition(&cfg, "IGNITED").is_none());
+    assert!(!std::fs::read_to_string(&cfg.journal_path)
+        .unwrap()
+        .contains("ignite_started"));
+    assert_eq!(
+        *w.whitelist.borrow(),
+        sentinel(),
+        "the stop lands with the lock held"
+    );
+    // A resumed run finishes the manifest and goes LIVE.
+    *w.stop_during_cmd.borrow_mut() = None;
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+}
+
+#[test]
+fn halt_a_rollback_before_the_freeze_stops_the_voter() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    // The agent is stopped while ARMED (nothing frozen), then the operator rolls back.
+    w.stop_after_infos.set(4);
+    w.stop_on_hold.set(false);
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().starts_with(pulse_cutover::stop::STOPPED));
+    assert!(transition(&cfg, "FROZEN").is_none());
+    w.stop_after_infos.set(0);
+    assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
+    assert_eq!(
+        w.hooks.borrow().clone(),
+        ["stop-voter"],
+        "the voter is stopped, nothing else ran"
+    );
+}
+
+#[test]
+fn halt_every_command_after_the_freeze_keeps_the_seal() {
+    // A nodeos restart at the start of every halt ceremony command (voter restart and check, successor id, chain
+    // creation, each manifest command): after each, the lock is back before the next command and before ignition.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    w.drop_lock_on_cmd.set(true);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let ev = w.events.borrow().clone();
+    let restarts: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| *e == "restart")
+        .map(|(i, _)| i)
+        .collect();
+    let commands: Vec<String> = restarts.iter().map(|i| ev[i - 1].clone()).collect();
+    for c in [
+        "restart-voter",
+        "fake-voter-check",
+        "fake-chain-id",
+        "fake-create-chain",
+        "fake-scan",
+        "fake-attach",
+        "fake-verify",
+    ] {
+        assert!(
+            commands.iter().any(|h| h.contains(c)),
+            "{c} was exercised: {commands:?}"
+        );
+    }
+    let relock = format!("lock:{ADMISSION_LOCK_SENTINEL}");
+    for i in restarts {
+        let next = ev[i + 1..]
+            .iter()
+            .find(|e| e.starts_with("hook:") || e.starts_with("lock:") || *e == "IGNITE")
+            .unwrap();
+        assert_eq!(*next, relock, "after {}: {next}", ev[i - 1]);
+    }
+}
+
+#[test]
+fn halt_a_journal_armed_before_the_binding_needs_explicit_adoption() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 5;
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    run_to_stop(&cfg, &w);
+    strip_halt_binding(&cfg);
+    // The halt config on such a journal is refused (fail closed), the forced rollback included...
+    let e = rollback(&cfg, &w, true).unwrap_err();
+    assert!(
+        e.starts_with("refusing to operate") && e.contains("--adopt-halt-binding"),
+        "{e}"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+    // ...until the operator adopts the binding: then the journal is bound and the forced rollback completes.
+    let (journal, recovered) = Journal::open(&cfg.journal_path).unwrap();
+    let mut m = Machine::new(&cfg, &w, journal, recovered);
+    m.adopt_halt_binding();
+    let out = m.operator_rollback_opts(false, true).unwrap();
+    assert_eq!((out.state, out.failed), (State::Aborted, vec![]));
+    drop(m);
+    assert!(std::fs::read_to_string(&cfg.journal_path)
+        .unwrap()
+        .contains("halt_binding_adopted"));
+    assert_eq!(*w.whitelist.borrow(), Vec::<String>::new());
+    // A plain config on the adopted journal is now refused like on any halt journal.
+    let mut plain = cfg.clone();
+    plain.halt_ceremony = None;
+    assert!(rollback(&plain, &w, false)
+        .unwrap_err()
+        .starts_with("refusing to operate"));
+}
+
+#[test]
+fn halt_an_older_journal_without_the_halt_ceremony_works_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    config(dir.path(), "");
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("plain.toml"),
+        &text[..text.find("[halt_ceremony]").unwrap()],
+    )
+    .unwrap();
+    let plain = Config::load(&dir.path().join("plain.toml")).unwrap();
+    let w = World::new(dir.path());
+    w.stop_after_infos.set(4);
+    w.stop_on_hold.set(false);
+    let r = run(&plain, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().starts_with(pulse_cutover::stop::STOPPED));
+    strip_halt_binding(&plain);
+    w.stop_after_infos.set(0);
+    assert_eq!(rollback(&plain, &w, false), Ok((State::Aborted, vec![])));
+}
+
+#[test]
+fn halt_a_voter_that_runs_but_never_signs_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().voter_check_timeout_secs = 2;
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    w.voter_never_signs.set(true);
+    run_to_halt(&cfg, &w);
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(reason.contains("did not sign"), "{reason}");
+    assert!(detail["error"]
+        .as_str()
+        .unwrap()
+        .contains("producer pause unverified: true"));
+    assert!(!w.hooks.borrow().contains(&"IGNITE".to_string()));
+    assert!(
+        !dir.path().join("manifest-cmds.log").exists(),
+        "halted before the confirmation wait"
+    );
+}
+
+/// Rewrite the journal as an agent from before the halt binding wrote it: no `halt_ceremony` in the arming record.
+fn strip_halt_binding(cfg: &Config) {
+    let text = std::fs::read_to_string(&cfg.journal_path).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            if v["kind"] == "transition" && v["state"] == "ARMED" {
+                v["data"].as_object_mut().unwrap().remove("halt_ceremony");
+            }
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&cfg.journal_path, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn halt_the_example_manifest_templates_need_no_hand_editing() {
+    // Every placeholder in examples/ceremony.toml's manifest_cmds is one the agent fills in, and no `<...>` literal is
+    // left for per-host editing.
+    let text = include_str!("../examples/ceremony.toml");
+    let templates: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("#   \"/opt/pulsevm/bin/xpr_"))
+        .collect();
+    assert_eq!(templates.len(), 3, "{templates:?}");
+    for t in templates {
+        assert!(!t.contains('<'), "hand-edited literal left: {t}");
+        for p in halt::template_placeholders(t) {
+            assert!(
+                halt::MANIFEST_PLACEHOLDERS.contains(&p.as_str()),
+                "{p} in {t}"
+            );
+        }
+    }
 }

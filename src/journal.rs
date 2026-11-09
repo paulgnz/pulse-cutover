@@ -180,6 +180,9 @@ pub struct Recovered {
     /// The `halt_ceremony` value of the arming record: Null for a ceremony without the halt ceremony, its binding
     /// (`config::Config::halt_binding`) otherwise. None = no arming record yet. A config whose binding differs is refused.
     pub armed_halt: Option<Value>,
+    /// The arming record predates the halt binding (no `halt_ceremony` key): a non-halt config runs as before; a
+    /// `[halt_ceremony]` config is refused unless the operator adopts the binding (`halt_binding_adopted`).
+    pub armed_halt_unrecorded: bool,
 }
 
 /// r30 round 9: one entry of the pause-episode log (`Recovered::pause_events`).
@@ -652,15 +655,13 @@ impl Journal {
                 // The halt ceremony binding of the arming record (null = this journal runs without it).
                 if st == State::Armed
                     && out.armed_halt.is_none()
+                    && !out.armed_halt_unrecorded
                     && entry.data.get("mode").is_some()
                 {
-                    out.armed_halt = Some(
-                        entry
-                            .data
-                            .get("halt_ceremony")
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    );
+                    match entry.data.get("halt_ceremony") {
+                        Some(v) => out.armed_halt = Some(v.clone()),
+                        None => out.armed_halt_unrecorded = true,
+                    }
                 }
                 if st == State::Armed
                     && out.undo_tracking.is_none()
@@ -930,6 +931,13 @@ impl Journal {
                 .and_then(|v| v.as_str())
             {
                 out.halt_voter_platform_fed = Some(v.to_string());
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_binding_adopted")
+                .filter(|v| v.is_object())
+            {
+                out.armed_halt = Some(v.clone());
             }
             if let Some(v) = entry.data.get("halt_voter_fed").filter(|v| v.is_object()) {
                 out.halt_voter_fed = Some(v.clone());

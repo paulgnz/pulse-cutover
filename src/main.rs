@@ -48,7 +48,7 @@ mutating (normally driven by install.sh / cutover.sh):
   join            a STRANDED/ABORTED producer joins the target chain a quorum of the event already runs LIVE";
 
 const HELP_RUN: &str = "\
-pulse-cutover run --config ceremony.toml
+pulse-cutover run --config ceremony.toml [--adopt-halt-binding]
 
 Runs the cutover ceremony described by the config, journaling every step:
 ARMED -> FROZEN -> SNAPSHOTTED -> VERIFIED -> IGNITED [-> FLIPPED] -> LIVE.
@@ -59,6 +59,9 @@ wraps this with preflight checks and plain-language output.
 
 Exit codes: 0 = LIVE, 1 = did not reach LIVE (journal has the reason), 4 = ABORTED with the rollback incomplete,
 6 = stopped by SIGTERM / SIGINT at a safe point (journaled `stopped_by_signal`; never inside a pause or resume).
+--adopt-halt-binding: a journal armed before the halt ceremony binding existed is bound to this config's
+[halt_ceremony] (printed, then journaled `halt_binding_adopted`); without it such a journal is refused with a halt
+config. Journals without the halt ceremony are unaffected.
 If the process dies, re-run the same command — it resumes from the journal.
 
 EXAMPLES
@@ -81,7 +84,7 @@ chain the source belongs to (docs/DESIGN-shadow.md, manual recovery); a new shad
 fresh journal.";
 
 const HELP_ROLLBACK: &str = "\
-pulse-cutover rollback --config ceremony.toml [--wait SECS] [--force-after-ignite] [--force-stranded --i-understand] [--no-journal-i-know]
+pulse-cutover rollback --config ceremony.toml [--wait SECS] [--force-after-ignite] [--force-stranded --i-understand] [--no-journal-i-know] [--adopt-halt-binding]
 pulse-cutover rollback --config ceremony.toml --cancel-intent --i-understand
 
 What `./cutover.sh abort` runs. It takes the journal's exclusive lock (waiting up to --wait
@@ -544,6 +547,22 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     })
 }
 
+/// `--adopt-halt-binding` (run, rollback): a journal armed before the halt ceremony binding existed is bound to this
+/// config's `[halt_ceremony]`; what will be bound is printed first.
+fn adopt_halt_binding_if_asked<O: pulse_cutover::ops::ChainOps>(
+    args: &[String],
+    cfg: &Config,
+    machine: &mut Machine<'_, O>,
+) {
+    if flag(args, "--adopt-halt-binding") {
+        eprintln!(
+            "--adopt-halt-binding: if this journal's arming record has no halt ceremony binding, it will be bound to: {}",
+            cfg.halt_binding()
+        );
+        machine.adopt_halt_binding();
+    }
+}
+
 fn load_config(args: &[String]) -> Result<Config, String> {
     let path = arg(args, "--config").ok_or("missing --config")?;
     let cfg = Config::load(&PathBuf::from(path))?;
@@ -576,6 +595,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         eprintln!("resuming ceremony from journaled state {state}");
     }
     let mut machine = Machine::new(&cfg, &ops, journal, recovered);
+    adopt_halt_binding_if_asked(args, &cfg, &mut machine);
     let terminal = match machine.run() {
         Ok(t) => t,
         Err(e) if e.starts_with("HALTED") || e.contains("HALTED (journaled)") => {
@@ -843,6 +863,7 @@ fn cmd_rollback(args: &[String]) -> Result<(), String> {
     .with_hook_timeout(cfg.hooks.timeout_secs)
     .with_pgid_file_for(&cfg.journal_path);
     let mut machine = Machine::new(&cfg, &ops, journal, recovered);
+    adopt_halt_binding_if_asked(args, &cfg, &mut machine);
     let result = machine.operator_rollback_opts(force, flag(args, "--force-stranded"));
     drop(machine); // releases the journal lock
     if audit_only {
