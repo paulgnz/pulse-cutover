@@ -21,7 +21,8 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   paused it) and the head is still; that pause is adopted, never resumed by the agent. The emptiness audit covers H+1
   up to the actual paused head. On timeout a producing source is reopened (lock lifted, `on_abort`); a source the
   voter holds paused strands.
-- The upstream import gets `--leap-snapshot <the H snapshot>`; without the mode its argument vector is unchanged.
+- The upstream import (and the readiness drill's) gets `--leap-snapshot <the H snapshot>`: the halt ceremony branch's
+  converter refuses a checkpoint without it. Without the mode the argument vector is unchanged.
 - The chain config carries `migration_local_checkpoint_sha256` = this node's own checkpoint sha256.
 - After VERIFIED the agent writes its own checkpoint sha256 and migration genesis path into the voter's config
   (`voter_config`) and runs `voter_restart_cmd`, journaled, skipped when already done; never from a coordinator.
