@@ -64,6 +64,10 @@ pub struct Config {
     /// state with the mainnet chain_id. Required with `ceremony.shadow = true`, refused without it.
     #[serde(default)]
     pub shadow: Option<crate::shadow::ShadowCfg>,
+    /// Opt-in: cooperate with the upstream halt ceremony (PR #129; docs/HALT-CEREMONY.md). Producer mode,
+    /// `schedule_at_h`, upstream backend only. Unset (the default): the ceremony runs exactly as without it.
+    #[serde(default)]
+    pub halt_ceremony: Option<HaltCeremony>,
     /// Append-only JSONL journal — the ceremony's evidence log and the
     /// resume-after-crash source of truth.
     pub journal_path: PathBuf,
@@ -712,6 +716,79 @@ pub struct Upstream {
     pub source_block_rpc_url: Option<String>,
 }
 
+/// The upstream halt ceremony (PR #129), opt-in (docs/HALT-CEREMONY.md). The producers' voters (one per producer,
+/// upstream's `xpr_cutover_voter`) pause every producer at an agreed stop height P > H and sign a confirmation over
+/// P's block id and the checkpoint; the target refuses to boot without that proof in its manifest. With this section
+/// the agent keeps its admission lock and edge freeze from H − `freeze_lead_blocks`, snapshots exactly H as before,
+/// and then, instead of pausing the producer itself, waits for the voter's pause at P; it converts with
+/// `--leap-snapshot`, pins its own checkpoint in the chain config, feeds its voter, and builds the boot manifest with
+/// the halt pair before ignition.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HaltCeremony {
+    /// The agreed stop height P. Written by `await` from the SIGNED event's `stop_height` (bound into the event hash).
+    /// 0 = not known yet (an `await` base config); `run` refuses 0.
+    #[serde(default)]
+    pub stop_height: u64,
+    /// P − H must be at least this many blocks (and at most 4096, the upstream gate's limit). Set it from the measured
+    /// finality lag: P − H >= 2 × (head − LIB) + 12, or the snapshot of H never finalizes. Default 12.
+    #[serde(default = "default_min_stop_window")]
+    pub min_stop_window_blocks: u64,
+    /// After the H snapshot lands: how long to wait for the local head to reach P with the producer paused by its
+    /// voter and the head still. Past it the ceremony aborts (docs/HALT-CEREMONY.md, abort path). Default 1800.
+    #[serde(default = "default_halt_pause_timeout")]
+    pub pause_timeout_secs: u64,
+    /// The ceremony contract account (upstream `contracts/cutover`). Right before the freeze the agent reads its
+    /// `ceremony` singleton and refuses to lock unless the declaration for H is FINALIZED: the lock refuses every
+    /// transaction, the remaining declaration votes included, and the voters pause only after a finalized declaration.
+    /// Unset = no check (a production-profile problem; the memo vehicle is rehearsal-only upstream).
+    #[serde(default)]
+    pub ceremony_contract: Option<String>,
+    /// Where `pulse-cutover halt-capture` writes H's block and header state and the pairs H+1..P
+    /// (`block-<n>.json`, `block-<n>.state.json`). The manifest step requires a complete capture.
+    pub capture_dir: PathBuf,
+    /// The voter's JSON config file. After VERIFIED the agent writes its OWN checkpoint sha256 and migration genesis
+    /// path into `confirmation.checkpoint_sha256` / `confirmation.migration_genesis` (journaled, idempotent). Unset =
+    /// configure the voter by hand (a production-profile problem).
+    #[serde(default)]
+    pub voter_config: Option<PathBuf>,
+    /// Restarts the voter after its config changed (e.g. `systemctl restart xpr-cutover-voter`). Needs `voter_config`.
+    #[serde(default)]
+    pub voter_restart_cmd: Option<String>,
+    /// File-drop source of the collected confirmations: a directory of single-signature confirmation files (each
+    /// producer's voter `out_file`) or one merged file. The manifest step merges them (`halt-confirmations` does the
+    /// same by hand). A network coordinator source is not implemented.
+    pub confirmations_dir: PathBuf,
+    /// The frozen active schedule's size: the quorum is strictly more than two thirds of it (15 of 21). Default 21.
+    #[serde(default = "default_committee_size")]
+    pub committee_size: usize,
+    /// How long the manifest step waits (after chain creation) for a quorum of confirmations before it halts. Default
+    /// 1800.
+    #[serde(default = "default_confirmations_timeout")]
+    pub confirmations_timeout_secs: u64,
+    /// The commands that build the boot manifest with the halt pair, run in order after chain creation and before
+    /// ignition (upstream order: `xpr_scan_contract_votes`, `xpr_attach_source_block`, `xpr_verify_manifest`). Each
+    /// must succeed; any failure stops the agent before ignition (it halts: chain creation has happened). The result
+    /// (`{manifest_out}`) replaces the boot manifest and its sha256 is journaled. Placeholders: {checkpoint_manifest},
+    /// {checkpoint}, {manifest_out}, {genesis}, {chain_config}, {block_h}, {halt_state}, {post_pairs},
+    /// {confirmation}, {fragment}, {sidecar}, {h}, {p}, {source_rpc}, {contract}, {blockchain_id}, {capture_dir}.
+    #[serde(default)]
+    pub manifest_cmds: Vec<String>,
+}
+
+fn default_min_stop_window() -> u64 {
+    12
+}
+fn default_halt_pause_timeout() -> u64 {
+    1800
+}
+fn default_committee_size() -> usize {
+    21
+}
+fn default_confirmations_timeout() -> u64 {
+    1800
+}
+
 impl Upstream {
     /// Both halves of the upstream ignition are configured (else the ceremony is verify-only).
     pub fn ignite_configured(&self, target: &Target) -> bool {
@@ -1241,6 +1318,9 @@ impl Config {
                     .into(),
             );
         }
+        if let Some(hc) = &config.halt_ceremony {
+            config.check_halt_ceremony(hc)?;
+        }
         // r30 round 7 (review F2): the default lock_dir depends on which user runs (a root ceremony and a non-root
         // drill or loop would lock different directories and stop excluding each other). XPR mainnet configs (the
         // ceremony, its drills and loops all load a ceremony-profile config) must name it.
@@ -1251,6 +1331,65 @@ impl Config {
             eprintln!("WARNING: {why}");
         }
         Ok(config)
+    }
+
+    /// `[halt_ceremony]` is the producer-side cooperation with the upstream halt ceremony: a scheduled cut at exactly H,
+    /// converted with the upstream tools, on a producer whose voter pauses it.
+    fn check_halt_ceremony(&self, hc: &HaltCeremony) -> Result<(), String> {
+        let c = &self.ceremony;
+        if c.mode != Mode::Producer
+            || c.freeze_strategy != FreezeStrategy::ScheduleAtH
+            || c.import_backend != ImportBackend::Upstream
+        {
+            return Err("[halt_ceremony] needs mode = \"producer\", freeze_strategy = \"schedule_at_h\" and \
+                        import_backend = \"upstream\" (the upstream halt ceremony boots from an upstream checkpoint)"
+                .into());
+        }
+        if c.derive_h_at_arm {
+            return Err("[halt_ceremony] cannot derive H at arm time: H and the stop height P are agreed in advance".into());
+        }
+        if hc.pause_timeout_secs == 0 || hc.confirmations_timeout_secs == 0 {
+            return Err(
+                "halt_ceremony.pause_timeout_secs and confirmations_timeout_secs must be > 0"
+                    .into(),
+            );
+        }
+        if hc.committee_size == 0 {
+            return Err("halt_ceremony.committee_size must be at least 1".into());
+        }
+        if hc.min_stop_window_blocks == 0
+            || hc.min_stop_window_blocks > crate::halt::MAX_STOP_WINDOW_BLOCKS
+        {
+            return Err(format!(
+                "halt_ceremony.min_stop_window_blocks = {} must be within 1..={}",
+                hc.min_stop_window_blocks,
+                crate::halt::MAX_STOP_WINDOW_BLOCKS
+            ));
+        }
+        if hc.voter_restart_cmd.is_some() && hc.voter_config.is_none() {
+            return Err("halt_ceremony.voter_restart_cmd needs halt_ceremony.voter_config".into());
+        }
+        if let Some(n) = &hc.ceremony_contract {
+            if n.is_empty()
+                || n.len() > 12
+                || !n
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'1'..=b'5' | b'.'))
+            {
+                return Err(format!(
+                    "halt_ceremony.ceremony_contract {n:?} is not an account name"
+                ));
+            }
+        }
+        if c.freeze_height > 0 && hc.stop_height > 0 {
+            crate::halt::check_stop_height(
+                c.freeze_height,
+                hc.stop_height,
+                hc.min_stop_window_blocks,
+            )
+            .map_err(|e| format!("halt_ceremony.stop_height: {e}"))?;
+        }
+        Ok(())
     }
 
     /// r30 round 7/8: Some(why) when this is an XPR mainnet ceremony-profile config without an explicit
@@ -1422,6 +1561,17 @@ impl Config {
                 out.push("coordination.producer_gate is not set (the signed event must bind every producer that can produce before the pause: coord.mjs event --producer-gate yes)".into());
             }
         }
+        if let Some(hc) = &self.halt_ceremony {
+            if hc.ceremony_contract.is_none() {
+                out.push("halt_ceremony.ceremony_contract is not set (the declaration must be checked finalized before the lock refuses its votes)".into());
+            }
+            if hc.voter_config.is_none() {
+                out.push("halt_ceremony.voter_config is not set (the voter must sign this node's own checkpoint, fed by the agent)".into());
+            }
+            if hc.manifest_cmds.is_empty() {
+                out.push("halt_ceremony.manifest_cmds is empty (the target refuses to boot without the halt pair in its manifest)".into());
+            }
+        }
         match c.import_backend {
             ImportBackend::Upstream => {
                 if self
@@ -1571,6 +1721,14 @@ impl Config {
             && !(self.ceremony.derive_h_at_arm && self.ceremony.freeze_margin.is_some())
         {
             return Err("ceremony.freeze_height is 0: this config waits for a coordinator event. Run `pulse-cutover await` with it (H comes from the signed event), or set freeze_height"
+                .into());
+        }
+        if self
+            .halt_ceremony
+            .as_ref()
+            .is_some_and(|hc| hc.stop_height == 0)
+        {
+            return Err("halt_ceremony.stop_height is 0: the agreed stop height P comes from the signed event (`pulse-cutover await`) or is typed in with H"
                 .into());
         }
         Ok(())

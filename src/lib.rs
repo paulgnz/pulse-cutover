@@ -8,6 +8,7 @@ pub mod coord;
 pub mod doctor;
 pub mod drill;
 pub mod fleet;
+pub mod halt;
 pub mod journal;
 pub mod keys;
 pub mod live_watch;
