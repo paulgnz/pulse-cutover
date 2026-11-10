@@ -1105,32 +1105,61 @@ pub fn run_ceremony_child(derived: &Path) -> Result<i32, String> {
     }
 }
 
-/// The halt ceremony, at `await`: an event whose published schedule hash this node's live active schedule does not
-/// match is refused (and re-checked on the next poll), long before anything irreversible. Unknown is never yes.
+/// What `await` found when it held a halt event's published schedule hash against the node's live schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleCheck {
+    /// The live active schedule hashes to the pin (or the event / node has no halt ceremony).
+    Holds,
+    /// `get_producer_schedule` could not be read, after the retries: nothing is known about the schedule.
+    Unreadable(String),
+    /// It was read, and it is not the published schedule (or a change is staged).
+    Changed(String),
+}
+
+/// The halt ceremony, at `await`: the node's live active schedule against the event's published hash. The read is
+/// retried (`attempts`, `retry_ms` apart) so one failed request is not taken for a schedule change.
 pub(crate) fn await_schedule_check(
     a: &ureq::Agent,
     cfg: &Config,
     ev: &Value,
-) -> Result<(), String> {
+    attempts: u32,
+    retry_ms: u64,
+) -> ScheduleCheck {
     let (Some(hc), Some(pin)) = (cfg.halt_ceremony.as_ref(), ev["schedule_sha256"].as_str()) else {
-        return Ok(());
+        return ScheduleCheck::Holds;
     };
-    let live = a
-        .post(&format!(
-            "{}/v1/chain/get_producer_schedule",
-            cfg.source.rpc_url.trim_end_matches('/')
-        ))
-        .send_json(json!({}))
-        .map_err(|e| {
-            format!("cannot read get_producer_schedule to check the published schedule hash: {e}")
-        })?
-        .into_json::<Value>()
-        .map_err(|e| format!("get_producer_schedule: bad json: {e}"))?;
-    let version = ev["schedule_version"].as_u64().or(hc.schedule_version);
-    match crate::halt::schedule_pin_problem(&live, pin, version) {
-        None => Ok(()),
-        Some(why) => Err(format!("schedule pin: {why}")),
+    let url = format!(
+        "{}/v1/chain/get_producer_schedule",
+        cfg.source.rpc_url.trim_end_matches('/')
+    );
+    let mut last = String::new();
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(retry_ms));
+        }
+        let live = match a.post(&url).send_json(json!({})) {
+            Ok(r) => match r.into_json::<Value>() {
+                Ok(v) => v,
+                Err(e) => {
+                    last = format!("bad json: {e}");
+                    continue;
+                }
+            },
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let version = ev["schedule_version"].as_u64().or(hc.schedule_version);
+        return match crate::halt::schedule_pin_problem(&live, pin, version) {
+            None => ScheduleCheck::Holds,
+            Some(why) => ScheduleCheck::Changed(format!("schedule pin: {why}")),
+        };
     }
+    ScheduleCheck::Unreadable(format!(
+        "could not read the source's schedule (get_producer_schedule, {} attempts): {last}",
+        attempts.max(1)
+    ))
 }
 
 pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
@@ -1274,7 +1303,10 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                 {
                     accepted = None;
                     let valid = validate_event(&ev, cfg, &co.network, head, co.min_lead_blocks)
-                        .and_then(|h| await_schedule_check(&a, cfg, &ev).map(|_| h));
+                        .and_then(|h| match await_schedule_check(&a, cfg, &ev, 3, 1000) {
+                            ScheduleCheck::Holds => Ok(h),
+                            ScheduleCheck::Unreadable(e) | ScheduleCheck::Changed(e) => Err(e),
+                        });
                     match valid {
                         Ok(h) => {
                             accepted = Some((id.clone(), h, hash.clone()));
@@ -1298,19 +1330,32 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                             note(&format!("REJECTED event {id}: {e}"), &mut last_note);
                         }
                     }
-                } else if let Err(e) = await_schedule_check(&a, cfg, &ev) {
-                    // An accepted halt event is held to its schedule pin on every poll: a schedule that changed since
-                    // withdraws the acceptance (no stale readiness); the next poll validates the event from scratch.
-                    accepted = None;
-                    write_state(
-                        cfg,
-                        &json!({"event_id": id, "accepted": false, "withdrawn": true, "reason": e}),
-                    );
-                    note(
-                        &format!("WITHDREW acceptance of event {id}: {e} (re-checked on every poll; a changed \
-                                  schedule needs a new pin and a new event)"),
-                        &mut last_note,
-                    );
+                } else {
+                    match await_schedule_check(&a, cfg, &ev, 3, 1000) {
+                        ScheduleCheck::Holds => {}
+                        // An accepted halt event is held to its schedule pin on every poll: a schedule that changed
+                        // since withdraws the acceptance (no stale readiness); the next poll validates the event from
+                        // scratch.
+                        ScheduleCheck::Changed(e) => {
+                            accepted = None;
+                            write_state(
+                                cfg,
+                                &json!({"event_id": id, "accepted": false, "withdrawn": true, "reason": e}),
+                            );
+                            note(
+                                &format!("WITHDREW acceptance of event {id}: {e} (re-checked on every poll; a \
+                                          changed schedule needs a new pin and a new event)"),
+                                &mut last_note,
+                            );
+                        }
+                        // Nothing is known: the acceptance stands (ARM and the step right before the freeze read the
+                        // schedule again and refuse on unknown), and the failed read is reported as what it is.
+                        ScheduleCheck::Unreadable(e) => note(
+                            &format!("event {id} stays accepted, but {e}: retried on the next poll (ARM and the \
+                                      freeze refuse while it cannot be read)"),
+                            &mut last_note,
+                        ),
+                    }
                 }
             }
             Some(Err(e)) => note(&format!("ignoring event: {e}"), &mut last_note),
@@ -1745,6 +1790,27 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A local HTTP server that answers the first `failures` requests with HTTP 500, then `body` once.
+    fn serve_json_after_failures(body: Value, failures: usize) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for i in 0..=failures {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let (status, b) = if i < failures {
+                    ("500 Internal Server Error", "{}".to_string())
+                } else {
+                    ("200 OK", body.to_string())
+                };
+                let _ = write!(c, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            }
+        });
+        format!("http://{addr}")
+    }
+
     #[test]
     fn halt_await_checks_the_live_schedule_against_the_pin_every_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -1769,10 +1835,13 @@ mod tests {
             ),
             "a.toml",
         );
-        assert_eq!(await_schedule_check(&a, &same, &ev), Ok(()));
         assert_eq!(
-            await_schedule_check(&a, &same, &ev),
-            Ok(()),
+            await_schedule_check(&a, &same, &ev, 1, 0),
+            ScheduleCheck::Holds
+        );
+        assert_eq!(
+            await_schedule_check(&a, &same, &ev, 1, 0),
+            ScheduleCheck::Holds,
             "every poll asks again"
         );
         let mut changed = active.clone();
@@ -1784,14 +1853,47 @@ mod tests {
             ),
             "b.toml",
         );
-        let e = await_schedule_check(&a, &moved, &ev).unwrap_err();
-        assert!(
-            e.contains("schedule pin") && e.contains("not the published"),
-            "{e}"
+        match await_schedule_check(&a, &moved, &ev, 3, 0) {
+            ScheduleCheck::Changed(e) => assert!(
+                e.contains("schedule pin") && e.contains("not the published"),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // A failed read is retried, and reported as unreadable, never as a changed schedule.
+        let flaky = cfg_for(
+            &serve_json_after_failures(
+                json!({"active": active, "pending": null, "proposed": null}),
+                1,
+            ),
+            "f.toml",
         );
-        // Unknown is never yes.
+        assert_eq!(
+            await_schedule_check(&a, &flaky, &ev, 3, 0),
+            ScheduleCheck::Holds
+        );
+        // A single read (what `await` did before the retry) takes the same failure as unreadable, at most.
+        let flaky_once = cfg_for(
+            &serve_json_after_failures(
+                json!({"active": active, "pending": null, "proposed": null}),
+                1,
+            ),
+            "g.toml",
+        );
+        assert!(matches!(
+            await_schedule_check(&a, &flaky_once, &ev, 1, 0),
+            ScheduleCheck::Unreadable(_)
+        ));
         let down = cfg_for("http://127.0.0.1:9", "c.toml");
-        assert!(await_schedule_check(&a, &down, &ev).is_err());
+        match await_schedule_check(&a, &down, &ev, 3, 0) {
+            ScheduleCheck::Unreadable(e) => {
+                assert!(
+                    e.contains("could not read") && e.contains("3 attempts"),
+                    "{e}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
