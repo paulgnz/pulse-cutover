@@ -400,6 +400,28 @@ fn quorum_poll<O: ChainOps>(
     }
 }
 
+/// The halt ceremony's emptiness audit of H+1..`through` (`halt_window_audit`): the range, the id of block P and a
+/// digest of every block id in the range, so a later read can tell whether the head or any block in it changed.
+fn halt_window_record(h: u64, through: u64, p: u64, ids: &[String]) -> serde_json::Value {
+    use sha2::Digest;
+    let p_block_id = p
+        .checked_sub(h + 1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| ids.get(i));
+    json!({"h": h, "through": through, "p": p, "p_block_id": p_block_id,
+        "blocks": ids.len(), "ids_sha256": hex::encode(sha2::Sha256::digest(ids.join("\n").as_bytes()))})
+}
+
+/// The last `halt_window_audit` this journal recorded (None: none yet).
+fn journaled_halt_window(path: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["data"].get("halt_window_audit").cloned())
+        .find(|a| a.is_object())
+}
+
 /// rc.31 round 4 (review MEDIUM-1): this journal's fleet memory for `event`: peers seen VERIFIED-or-later, the relay's
 /// marks state (first state id, highest generation journaled) and whether it ever went backwards.
 fn journaled_fleet_memory(path: &std::path::Path, event: &str) -> crate::fleet::FleetMemory {
@@ -5464,6 +5486,90 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
     }
 
+    /// The halt ceremony, SNAPSHOTTED, once the conversion is done and before VERIFIED: the upstream voter scans its
+    /// window once, from a head it read before the pause, and does not scan again after a reorg above P that keeps P's
+    /// id (docs/HALT-CEREMONY.md, known upstream defects). This agent does: it re-reads the head and every block id in
+    /// H+1..head and compares them with its journaled audit (`halt_window_audit`). If the head or any id changed (or no
+    /// audit is journaled), the range is audited again through the head it shows now and the new audit is journaled;
+    /// a transaction there aborts (strands: the freeze holds). Ok(false) after aborting.
+    fn halt_recheck_window(&mut self) -> Result<bool, String> {
+        let Some(hc) = self.cfg.halt_ceremony.clone() else {
+            return Ok(true);
+        };
+        let Some(cut) = self.cut_height else {
+            return Ok(true);
+        };
+        let p = hc.stop_height;
+        let mut audited = journaled_halt_window(&self.cfg.journal_path);
+        for _ in 0..5 {
+            let Some(info) = self.src_or_abort("get_info", |o| o.source_info())? else {
+                return Ok(false);
+            };
+            let through = info.head_block_num.max(
+                audited
+                    .as_ref()
+                    .and_then(|a| a["through"].as_u64())
+                    .unwrap_or(0),
+            );
+            let mut ids = Vec::new();
+            for n in (cut + 1)..=through {
+                match self.ops.source_block_id(n) {
+                    Ok((id, _)) => ids.push(id.to_lowercase()),
+                    Err(e) => {
+                        self.abort(
+                            "halt ceremony: a post-cut block could not be re-read before VERIFIED",
+                            json!({"block": n, "cut_height": cut, "error": e}),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+            let now = halt_window_record(cut, through, p, &ids);
+            let same = audited.as_ref().is_some_and(|a| {
+                a["through"] == now["through"] && a["ids_sha256"] == now["ids_sha256"]
+            });
+            if same {
+                return Ok(true);
+            }
+            self.journal.evidence(
+                self.state,
+                json!({"halt_window_changed": {"audited": audited, "now": now,
+                    "note": "the head or a block id in H+1..head changed since the emptiness audit: auditing again"}}),
+            )?;
+            let mut nonempty = vec![];
+            for n in (cut + 1)..=through {
+                match self.ops.source_block_tx_count(n) {
+                    Ok(0) => {}
+                    Ok(count) => nonempty.push(json!({"block": n, "transactions": count})),
+                    Err(e) => {
+                        self.abort(
+                            "burn-off audit could not read a post-cut block",
+                            json!({"block": n, "cut_height": cut, "error": e}),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+            if !nonempty.is_empty() {
+                self.abort(
+                    "transactions landed after the cut and would be missing from the migrated state",
+                    json!({"cut_height": cut, "blocks": nonempty, "audited_through": through,
+                        "found_by": "the halt ceremony's re-audit before VERIFIED (the head or a block id in \
+                                     H+1..head changed after the first audit)"}),
+                )?;
+                return Ok(false);
+            }
+            self.journal
+                .evidence(self.state, json!({"halt_window_audit": now.clone()}))?;
+            audited = Some(now);
+        }
+        self.abort(
+            "halt ceremony: the blocks after the cut kept changing while they were audited",
+            json!({"cut_height": cut, "audited": audited}),
+        )?;
+        Ok(false)
+    }
+
     /// The halt ceremony, FROZEN, after the H snapshot landed. This agent never pauses the producer here: the producer's
     /// voter pauses it once the head reaches the agreed stop height P. The agent keeps its admission lock (re-read and
     /// re-applied every tick; the edge freeze stays closed) and waits until the local head is at or past P, the producer
@@ -5719,14 +5825,35 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // empty. Fail closed: a transaction here would be accepted on the
         // source chain and missing from the migrated state, and a block we
         // cannot read is not evidence that it was empty.
-        self.check_admission_lock(
-            "before the burn-off audit",
-            Some(at_pause.head_block_num),
-            true,
-        )?;
+        // The halt ceremony: the head is read again HERE, after the voter's pause was confirmed and the head stayed
+        // still, and the audit covers through that head (a block that arrived after the last pause read is covered).
+        // The ids of H+1..head are kept (journaled as `halt_window_audit`) and compared again before VERIFIED.
+        let halt_on = self.cfg.halt_ceremony.is_some();
+        let audit_through = if halt_on {
+            match self.src_or_abort("get_info", |o| o.source_info())? {
+                Some(i) => i.head_block_num.max(at_pause.head_block_num),
+                None => return Ok(()), // aborted inside
+            }
+        } else {
+            at_pause.head_block_num
+        };
+        self.check_admission_lock("before the burn-off audit", Some(audit_through), true)?;
         let mut burnoff_txs = 0u64;
         let mut burnoff_nonempty: Vec<serde_json::Value> = Vec::new();
-        for n in (cut_height + 1)..=at_pause.head_block_num {
+        let mut window_ids: Vec<String> = Vec::new();
+        for n in (cut_height + 1)..=audit_through {
+            if halt_on {
+                match self.ops.source_block_id(n) {
+                    Ok((id, _)) => window_ids.push(id.to_lowercase()),
+                    Err(e) => {
+                        self.abort(
+                            "burn-off audit could not read a post-cut block",
+                            json!({"block": n, "cut_height": cut_height, "error": e}),
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
             match self.ops.source_block_tx_count(n) {
                 Ok(0) => {}
                 Ok(count) => {
@@ -5768,6 +5895,13 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             return Ok(());
         }
 
+        if halt_on {
+            self.journal.evidence(
+                State::Frozen,
+                json!({"halt_window_audit": halt_window_record(cut_height, audit_through,
+                    self.cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height).unwrap_or(0), &window_ids)}),
+            )?;
+        }
         let host_path = self.cfg.map_snapshot_path(&snap.snapshot_name);
         if !host_path.exists() {
             self.abort(
@@ -5794,7 +5928,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 "cut_block_id": snap.head_block_id,
                 "last_source_block_time": cut_block_time,
                 "head_at_pause": at_pause.head_block_num,
-                "burnoff_blocks": at_pause.head_block_num - cut_height,
+                "burnoff_blocks": audit_through - cut_height,
                 "burnoff_transactions": burnoff_txs,
                 "quiescence_polls": self.cfg.ceremony.quiescence_polls,
                 "halt_stop_height": self.cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height),
@@ -6141,6 +6275,11 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 json!({"event_id": event_id, "during": "upstream verification (boot artifacts)"}),
             )?;
             return Ok(());
+        }
+        // The halt ceremony: the emptiness audit still holds now that the conversion is done (the head and every block
+        // id in H+1..head as audited), or it is re-run over what the chain shows now.
+        if !self.halt_recheck_window()? {
+            return Ok(()); // aborted inside
         }
         self.sha256 = Some(sha256.clone());
         self.checkpoint_sha256 = Some(outcome.checkpoint_sha256.clone());

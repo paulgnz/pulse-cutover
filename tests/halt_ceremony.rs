@@ -133,6 +133,13 @@ struct World {
     drop_lock_on_cmd: Cell<bool>,
     /// `stop-voter`: 0 = stops the voter, 1 = fails (the voter keeps running), 2 = stops it and the agent dies.
     voter_stop: Cell<u8>,
+    /// One more block, carrying a transaction, lands right after the agent adopted the voter's pause.
+    block_after_adoption: Cell<bool>,
+    /// Right after the agent's emptiness audit, the blocks above P are replaced by a fork (P keeps its id) whose first
+    /// block carries a transaction.
+    reorg_after_audit: Cell<bool>,
+    /// Blocks above this height are the fork's (0 = no fork).
+    fork_above: Cell<u64>,
     /// A SIGTERM arrives while this command runs.
     stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
@@ -181,6 +188,9 @@ impl World {
             voter_never_signs: Cell::new(false),
             drop_lock_on_cmd: Cell::new(false),
             voter_stop: Cell::new(0),
+            block_after_adoption: Cell::new(false),
+            reorg_after_audit: Cell::new(false),
+            fork_above: Cell::new(0),
             stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
@@ -201,7 +211,13 @@ impl World {
     }
 
     fn block_id(&self, n: u64) -> String {
-        fixture_block(n)["id"].as_str().unwrap().to_string()
+        let mut b = fixture_block(n);
+        if self.fork_above.get() > 0 && n > self.fork_above.get() {
+            // Another block at the same height (a different header, so a different id).
+            b["confirmed"] = json!(7);
+            return pulse_cutover::upstream::pack_signed_block(&b).unwrap().id;
+        }
+        b["id"].as_str().unwrap().to_string()
     }
 
     fn info(&self, head: u64) -> ChainInfo {
@@ -297,6 +313,18 @@ impl ChainOps for World {
             pulse_cutover::stop::request_for_this_thread();
         }
         self.produce();
+        let journal = std::fs::read_to_string(self.dir.join("journal.jsonl")).unwrap_or_default();
+        if self.block_after_adoption.get() && journal.contains("halt_voter_pause") {
+            self.block_after_adoption.set(false);
+            let b = self.head.get() + 1;
+            self.head.set(b);
+            self.tx_at.borrow_mut().insert(b, 1);
+        }
+        if self.reorg_after_audit.get() && journal.contains("halt_window_audit") {
+            self.reorg_after_audit.set(false);
+            self.fork_above.set(P);
+            self.tx_at.borrow_mut().insert(P + 1, 1);
+        }
         if self.capture_on.get() && self.capture_err.borrow().is_none() {
             if let Err(e) = halt::capture_tick(self, &self.dir.join("capture"), H, P) {
                 *self.capture_err.borrow_mut() = Some(e);
@@ -2169,4 +2197,78 @@ fn halt_config_checks_the_stop_height_before_any_arithmetic_on_it() {
     ))
     .unwrap_err();
     assert!(e.contains("committee_size"), "{e}");
+}
+
+#[test]
+fn halt_audit_reads_the_head_after_the_pause_and_covers_a_block_that_arrived_since() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.overshoot.set(2);
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    // A block arrives between the agent's last pause read (the pause adopted) and its audit.
+    w.block_after_adoption.set(true);
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(
+        st["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("transactions landed after the cut"),
+        "{st}"
+    );
+    let blocks = &st["data"]["detail"]["blocks"];
+    assert_eq!(blocks[0]["block"], json!(P + 3), "{blocks}");
+    assert!(!w.hooks.borrow().contains(&"IGNITE".to_string()));
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+}
+
+#[test]
+fn halt_a_reorg_above_p_that_keeps_p_is_audited_again_before_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.overshoot.set(3);
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    let p_id = w.block_id(P);
+    // After the audit, the blocks above P are replaced (P keeps its id); the new P+1 carries a transaction.
+    w.reorg_after_audit.set(true);
+    run_to_stop(&cfg, &w);
+    assert_eq!(w.block_id(P), p_id, "P kept its id");
+    assert!(
+        transition(&cfg, "VERIFIED").is_none(),
+        "stopped before VERIFIED"
+    );
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(st["data"]["detail"]["found_by"]
+        .as_str()
+        .unwrap()
+        .contains("re-audit before VERIFIED"));
+    assert_eq!(st["data"]["detail"]["blocks"][0]["block"], json!(P + 1));
+    assert!(entries(&cfg)
+        .iter()
+        .any(|v| !v["data"]["halt_window_changed"].is_null()));
+    assert!(!dir.path().join("create-chain.calls").exists());
+}
+
+#[test]
+fn halt_an_unchanged_window_is_not_audited_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.overshoot.set(3);
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let audit = entries(&cfg)
+        .into_iter()
+        .find_map(|v| v["data"].get("halt_window_audit").cloned())
+        .unwrap();
+    assert_eq!(audit["through"], json!(P + 3));
+    assert_eq!(audit["p_block_id"], json!(w.block_id(P)));
+    assert!(!entries(&cfg)
+        .iter()
+        .any(|v| !v["data"]["halt_window_changed"].is_null()));
 }
