@@ -189,7 +189,15 @@ pub struct Machine<'a, O: ChainOps> {
     /// The halt ceremony: the audited branch H+1..head (`halt_window_audit`; loaded from the journal when needed).
     halt_branch: Option<serde_json::Value>,
     /// The halt ceremony: since when the source has been seen producing past the audited head (ms; None = it is not).
-    halt_producing_since: Option<u64>,
+    /// The open production episode's start (Some(None) = loaded, none open; None = not loaded from the journal yet).
+    halt_producing_since: Option<Option<u64>>,
+    /// The head id the guard last saw, and since when it has been the head.
+    halt_head_still: Option<(String, u64)>,
+    /// Since when the source head has been below P (a resync), and since when it has been unreadable.
+    halt_below_p_since: Option<u64>,
+    halt_unreadable_since: Option<u64>,
+    /// An accepted source finding was journaled as applying (once).
+    halt_finding_noted: bool,
     /// The halt ceremony: the finality-lag samples (head − LIB) since ARM in this process: (first sample ms, largest
     /// lag, count).
     halt_lag: Option<(u64, u64, u64)>,
@@ -774,6 +782,88 @@ enum VoterStopIntent {
     Strand,
 }
 
+/// The halt ceremony's view of the source branch at one guard call.
+#[derive(Debug, Clone)]
+enum HaltBranch {
+    /// On the audited branch (or the new one was audited from the fork point and is acceptable).
+    Same,
+    /// Not decided yet, waited out with the lock held (a resync below P, an unreadable source), each bounded.
+    Pending(String),
+    /// Refused: the reason and the detail (with `finding`).
+    Refuse(String, serde_json::Value),
+}
+
+/// The finding the operator accepted after ignition (`unhalt --accept-source-finding`), the latest one.
+fn journaled_accepted_finding(path: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|v| v["data"].get("halt_source_finding_accepted").cloned())
+}
+
+/// The old-chain finding of this journal's latest HALT, for `unhalt --accept-source-finding`: only a halt after
+/// ignition (`halted_from` IGNITED) whose detail names an acceptable finding (`transaction`, `p_replaced`, `unreadable`).
+pub fn halted_source_finding(
+    path: &std::path::Path,
+    halted_from: State,
+) -> Result<serde_json::Value, String> {
+    if halted_from != State::Ignited {
+        return Err(format!(
+            "--accept-source-finding applies only to a HALT after ignition (this one halted from {halted_from})"
+        ));
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let detail = text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["kind"] == "transition" && v["state"] == "HALTED")
+        .map(|v| v["data"]["detail"].clone())
+        .ok_or("no HALTED transition in this journal")?;
+    match detail["finding"].as_str() {
+        Some("transaction" | "p_replaced" | "unreadable") => Ok(detail),
+        other => Err(format!(
+            "the HALT names no acceptable old-chain finding ({other:?}): --accept-source-finding does not apply; \
+             nothing was changed"
+        )),
+    }
+}
+
+/// Whether a finding is the one the operator accepted: the same kind and, for a transaction, the same blocks (number,
+/// id, count); for a replaced P, the same new id. An unreadable source is accepted as such.
+pub fn finding_matches(accepted: &serde_json::Value, found: &serde_json::Value) -> bool {
+    let kind = found["finding"].as_str();
+    if kind.is_none() || accepted["finding"].as_str() != kind {
+        return false;
+    }
+    match kind {
+        Some("transaction") => {
+            let key = |v: &serde_json::Value| -> Vec<(Option<u64>, Option<String>, Option<u64>)> {
+                v["blocks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| {
+                                (
+                                    b["block"].as_u64(),
+                                    b["id"].as_str().map(str::to_lowercase),
+                                    b["transactions"].as_u64(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            key(accepted) == key(found)
+        }
+        Some("p_replaced") => accepted["now"] == found["now"],
+        Some("unreadable") => true,
+        _ => false,
+    }
+}
+
 /// The halt ceremony's emptiness audit walk is bounded by at least this long (or `source.rpc_retry_secs` when longer).
 const HALT_WALK_MIN_MS: u64 = 300_000;
 
@@ -952,6 +1042,10 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             halt_voter_stop_failed: None,
             halt_branch: None,
             halt_producing_since: None,
+            halt_head_still: None,
+            halt_below_p_since: None,
+            halt_unreadable_since: None,
+            halt_finding_noted: false,
             halt_lag: None,
         }
     }
@@ -1619,7 +1713,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             // Every seal-keeping tick also holds the source to the audited branch (head id, LIB): a replaced block
             // is audited again at once, and a transaction strands (or, after chain creation, halts) with the lock held.
             if let Some((reason, detail)) = self.halt_branch_guard(at)? {
-                let reason = self.halt_guard_reason(&reason);
+                let reason = self.halt_guard_reason(&reason, &detail);
                 self.abort(&reason, detail)?;
                 return Err(self.stranded_exit()?);
             }
@@ -2486,7 +2580,13 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 let lag = info
                     .head_block_num
                     .saturating_sub(info.last_irreversible_block_num);
-                self.halt_lag = Some((self.ops.now_ms(), lag, 1));
+                if resumed {
+                    // A restart keeps the samples taken since ARM (journaled `halt_lag`).
+                    self.halt_lag_load();
+                } else {
+                    self.halt_lag = None;
+                }
+                self.halt_note_lag(info);
                 if let Some(why) = crate::halt::stop_window_finality_problem(
                     h,
                     hc.stop_height,
@@ -2495,17 +2595,19 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 ) {
                     problems.push(format!("halt_ceremony.stop_height: {why}"));
                 }
-                // The lag is sampled from ARM until the freeze: ARM must come at least one sampling window before it.
-                let to_freeze_ms = h
-                    .saturating_sub(self.cfg.ceremony.freeze_lead_blocks)
-                    .saturating_sub(info.head_block_num)
-                    .saturating_mul(500);
-                if to_freeze_ms < hc.lag_window() {
+                // The lag is sampled from ARM until the freeze: a fresh ARM must come at least one sampling window (plus
+                // the tolerance) before it, the same number of blocks `await` requires.
+                let needed = hc.arm_lead_blocks(self.cfg.ceremony.freeze_lead_blocks);
+                if !resumed && h < info.head_block_num.saturating_add(needed) {
                     problems.push(format!(
-                        "halt ceremony: only about {to_freeze_ms} ms remain until the freeze, less than the finality-lag \
-                         sampling window ({} ms, halt_ceremony.lag_window_ms; one schedule round by default): ARM earlier \
-                         (a later H)",
-                        hc.lag_window()
+                        "halt ceremony: ARM at head {} is only {} blocks before H = {h}; the finality lag must be \
+                         sampled for halt_ceremony.lag_window_ms = {} ms before the freeze, so ARM needs at least {needed} \
+                         blocks of lead (freeze lead {} + the window + {} blocks of tolerance): ARM earlier (a later H)",
+                        info.head_block_num,
+                        h.saturating_sub(info.head_block_num),
+                        hc.lag_window(),
+                        self.cfg.ceremony.freeze_lead_blocks,
+                        crate::config::LAG_TOLERANCE_BLOCKS
                     ));
                 }
             }
@@ -4615,7 +4717,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // The halt ceremony: the head id against the audited branch (a same-height replacement is not "the same").
         if self.halt_froze() && self.pause_adopted {
             return Ok(self
-                .halt_branch_guard("the sealed-source check")?
+                .halt_branch_settled("the sealed-source check")?
                 .map(|(reason, detail)| format!("{reason}: {detail}")));
         }
         let Some(paused) = self.head_at_pause else {
@@ -5608,6 +5710,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
         // The stop window against the finality lag, again right before the freeze: the largest lag sampled since ARM
         // (one more sample now), over at least the sampling window.
+        self.halt_lag_load();
         let window = match self.ops.source_info() {
             Ok(i) => {
                 self.halt_note_lag(&i);
@@ -5619,7 +5722,8 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                         "span_ms": now.saturating_sub(first), "max_lag": max_lag,
                         "margin": hc.lag_margin_blocks, "window_ms": hc.lag_window()}}),
                 )?;
-                if now.saturating_sub(first) < hc.lag_window() {
+                let tolerance = crate::config::LAG_TOLERANCE_BLOCKS * 500;
+                if now.saturating_sub(first).saturating_add(tolerance) < hc.lag_window() {
                     Some(format!(
                         "the finality lag was sampled over only {} ms, less than the sampling window ({} ms): the \
                          largest lag over a schedule round is not known (an agent restarted shortly before the \
@@ -5722,16 +5826,16 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         let limit_ms = self.cfg.rpc_retry_ms().max(HALT_WALK_MIN_MS);
         let deadline = self.ops.now_ms().saturating_add(limit_ms);
         for attempt in 0..5 {
-            let before = match self
-                .halt_read("get_info (halt emptiness audit)", |o| o.source_info())?
-            {
-                Ok(i) => i,
-                Err(e) => return Ok(Err((
-                    "burn-off audit could not read the source head (after the source read retries)"
-                        .into(),
-                    json!({"cut_height": cut, "error": e, "unreadable": true}),
-                ))),
-            };
+            let before =
+                match self.halt_read("get_info (halt emptiness audit)", |o| o.source_info())? {
+                    Ok(i) => i,
+                    Err(e) => {
+                        return Ok(Err((
+                            format!("burn-off audit could not read the source head ({e})"),
+                            json!({"cut_height": cut, "error": e, "unreadable": true}),
+                        )))
+                    }
+                };
             let head = before.head_block_num;
             if head <= cut {
                 return Ok(Err((
@@ -5767,7 +5871,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     Ok(b) => b,
                     Err(e) => {
                         return Ok(Err((
-                            "burn-off audit could not read a post-cut block (after the source read retries)".into(),
+                            format!("burn-off audit could not read a post-cut block ({e})"),
                             json!({"block": n, "cut_height": cut, "error": e, "unreadable": true}),
                         )))
                     }
@@ -5807,9 +5911,18 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     );
                 }
             }
-            let after = self
-                .halt_read("get_info (halt emptiness audit)", |o| o.source_info())?
-                .ok();
+            let after =
+                match self.halt_read("get_info (halt emptiness audit)", |o| o.source_info())? {
+                    Ok(i) => Some(i),
+                    Err(e) => {
+                        return Ok(Err((
+                            format!(
+                            "burn-off audit could not read the source head after the walk ({e})"
+                        ),
+                            json!({"cut_height": cut, "error": e, "unreadable": true}),
+                        )))
+                    }
+                };
             let steady = after
                 .as_ref()
                 .is_some_and(|a| a.head_block_id.eq_ignore_ascii_case(&before.head_block_id));
@@ -5866,44 +5979,74 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         )))
     }
 
-    /// A source read with the agent's bounded retry (`src_retry`: transient errors are retried within
-    /// `source.rpc_retry_secs`, a stop request lands in the stop path). Ok(Err(e)) = could not be read after that; a
-    /// stop is the outer Err.
+    /// A source read with the agent's bounded retry (`src_retry`), on its OWN deadline (never a share of an enclosing
+    /// tick's): transient errors are retried for up to `halt_read_bound_ms`, a stop request lands in the stop path.
+    /// Ok(Err(e)) = not read, labelled for what happened: an error answer (not retried), or no answer after retrying.
+    /// A stop is the outer Err.
     fn halt_read<T>(
         &mut self,
         what: &str,
         f: impl Fn(&O) -> Result<T, String>,
     ) -> Result<Result<T, String>, String> {
-        match self.src_retry(what, f) {
+        let bound = self.halt_read_bound_ms();
+        let outer = self
+            .tick_deadline
+            .replace(self.ops.now_ms().saturating_add(bound));
+        let r = self.src_retry(what, f);
+        self.tick_deadline = outer;
+        match r {
             Ok(v) => Ok(Ok(v)),
             Err(e) if e.starts_with(crate::stop::STOPPED) => Err(e),
-            Err(e) => Ok(Err(e)),
+            Err(e) if e.starts_with(SOURCE_UNREACHABLE) => Ok(Err(format!(
+                "no answer after retrying for up to {} s: {e}",
+                bound / 1000
+            ))),
+            Err(e) => Ok(Err(format!(
+                "the source answered with an error (not retried): {e}"
+            ))),
+        }
+    }
+
+    /// How long one halt-ceremony source read may retry: `source.rpc_retry_secs`, and after ignition at most a quarter
+    /// of `target.live_max_gap_secs` (at least one second), so the source side never eats the target's progress budget.
+    fn halt_read_bound_ms(&self) -> u64 {
+        let base = self.cfg.rpc_retry_ms();
+        if self.state == State::Ignited {
+            base.min((self.cfg.target.live_max_gap_secs.saturating_mul(1000) / 4).max(1000))
+        } else {
+            base
         }
     }
 
     /// The halt ceremony, after the emptiness audit, at every later guard (before VERIFIED, chain creation, the manifest
-    /// step and ignition, on every seal-keeping wait tick, and after ignition until LIVE): the source's head id must be
-    /// the audited branch's head id and LIB must not have gone back. A block id commits to its whole branch, so an equal
-    /// head id is the same branch; any difference re-audits from the fork point (`halt_branch_audit` with the known
-    /// branch), journals `halt_window_changed` and the delta of the new branch (`halt_window_audit` with `fork` and
-    /// `ids_above_fork`), and refuses:
-    /// - a transaction on the new branch;
-    /// - a branch without the audited block P: P's audited id is kept for good (a head below P is refused, never taken
-    ///   as a branch that forgets P), because the capture and the confirmations bind it;
-    /// - a source still producing past the audited head after `pause_timeout_secs` (its voter did not re-pause it).
+    /// step and ignition, on every seal-keeping wait tick, and after ignition until LIVE). A block id commits to its
+    /// whole branch, so the source's head id equal to the audited one is the same branch. Evaluated on every call:
+    /// - LIB going backwards is refused (a correct node never regresses LIB);
+    /// - continuous production past the pause (an open `halt_production_episode`, journaled, surviving a restart) is
+    ///   refused once it lasted `pause_timeout_secs`; the episode closes once the producer reports paused and the head
+    ///   has been still for one quiescence window;
+    /// - a head below P (a node resyncing after a crash) is WAITED for, with the lock held, up to `pause_timeout_secs`
+    ///   (Pending), then refused;
+    /// - a source that cannot be read is Pending until it has been unreadable for `source.rpc_retry_secs`, then
+    ///   refused (each read on its own bounded retry);
+    /// - any other difference re-audits from the fork point (journaling `halt_window_changed` and the delta), and
+    ///   refuses a transaction on the new branch or a block P other than the audited one (P's audited id is kept for
+    ///   good: the capture and the confirmations bind it).
     ///
-    /// Reads are retried (`halt_read`); a source that cannot be read after the retries is a refusal too. Ok(Some((reason,
-    /// detail))) = the caller aborts.
-    #[allow(clippy::type_complexity)]
-    fn halt_branch_guard(
-        &mut self,
-        at: &str,
-    ) -> Result<Option<(String, serde_json::Value)>, String> {
+    /// Every refusal names its finding (`detail.finding`: `transaction` with the blocks, `p_replaced` with the new id,
+    /// `unreadable`, `lib_back`, `below_p`, `producing`, ...). After ignition a finding the operator accepted
+    /// (`unhalt --accept-source-finding`, journaled) is not refused again.
+    fn halt_branch_check(&mut self, at: &str) -> Result<HaltBranch, String> {
         if self.cfg.halt_ceremony.is_none() || !self.halt_froze() || !self.pause_adopted {
-            return Ok(None);
+            return Ok(HaltBranch::Same);
         }
         let (Some(cut), Some(cut_id)) = (self.cut_height, self.cut_block_id.clone()) else {
-            return Ok(None); // not audited yet (before SNAPSHOTTED)
+            return Ok(HaltBranch::Same); // not audited yet (before SNAPSHOTTED)
+        };
+        let hc = self.cfg.halt_ceremony.clone().expect("halt ceremony");
+        let timeout_ms = hc.pause_timeout_secs.saturating_mul(1000);
+        let refuse = |reason: &str, detail: serde_json::Value| {
+            Ok(HaltBranch::Refuse(reason.to_string(), detail))
         };
         let known = match self
             .halt_branch
@@ -5912,99 +6055,138 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         {
             Some(k) => k,
             None => {
-                return Ok(Some((
-                    "halt ceremony: no audited branch is journaled for this cut".into(),
-                    json!({"at": at}),
-                )))
+                return refuse(
+                    "halt ceremony: no audited branch is journaled for this cut",
+                    json!({"at": at, "finding": "no_branch"}),
+                )
             }
         };
         let Some(audited_p) = known["p_block_id"].as_str().map(str::to_lowercase) else {
-            return Ok(Some((
-                "halt ceremony: the audited branch has no block P".into(),
-                json!({"at": at, "audited_through": known["through"]}),
-            )));
+            return refuse(
+                "halt ceremony: the audited branch has no block P",
+                json!({"at": at, "finding": "no_branch", "audited_through": known["through"]}),
+            );
         };
+        let now = self.ops.now_ms();
         let info = match self.halt_read("get_info (halt branch guard)", |o| o.source_info())? {
-            Ok(i) => i,
+            Ok(i) => {
+                self.halt_unreadable_since = None;
+                i
+            }
             Err(e) => {
-                return Ok(Some((
-                    format!(
-                        "halt ceremony: the source head could not be read to compare it with the audited branch, \
-                         after the source read retries ({e})"
-                    ),
-                    json!({"at": at, "unreadable": true}),
-                )))
+                let since = *self.halt_unreadable_since.get_or_insert(now);
+                if now.saturating_sub(since) < self.cfg.rpc_retry_ms() {
+                    return Ok(HaltBranch::Pending(format!(
+                        "the source head cannot be read ({e})"
+                    )));
+                }
+                return self.halt_unless_accepted(
+                    "halt ceremony: the source could not be read to compare it with the audited branch",
+                    json!({"at": at, "finding": "unreadable", "error": e,
+                        "unreadable_for_ms": now.saturating_sub(since)}),
+                );
             }
         };
+        let audited_lib = known["lib"].as_u64().unwrap_or(0);
+        if info.last_irreversible_block_num < audited_lib {
+            return refuse(
+                "halt ceremony: the source's LIB went backwards since the emptiness audit (a correct node never \
+                 regresses LIB)",
+                json!({"at": at, "finding": "lib_back", "audited_lib": audited_lib,
+                    "lib": info.last_irreversible_block_num, "head": info.head_block_num}),
+            );
+        }
+        if let Some(r) = self.halt_production_tick(&info, timeout_ms, at)? {
+            return Ok(r);
+        }
         let same_head = known["head_id"]
             .as_str()
             .is_some_and(|h| h.eq_ignore_ascii_case(&info.head_block_id));
-        let lib_ok = info.last_irreversible_block_num >= known["lib"].as_u64().unwrap_or(0);
-        if same_head && lib_ok && known["ids"].is_array() {
-            self.halt_branch = Some(known);
-            return Ok(None);
+        if same_head && known["ids"].is_array() {
+            self.halt_below_p_since = None;
+            if info.last_irreversible_block_num != audited_lib {
+                let mut k = known;
+                k["lib"] = json!(info.last_irreversible_block_num);
+                self.halt_branch = Some(k);
+            } else {
+                self.halt_branch = Some(known);
+            }
+            return Ok(HaltBranch::Same);
         }
         let p = known["p"].as_u64().unwrap_or(0);
         if info.head_block_num < p {
-            return Ok(Some((
-                "halt ceremony: the source head fell below P after the emptiness audit (a branch without the audited \
-                 block P; the capture and the confirmations bind its id)"
-                    .into(),
-                json!({"at": at, "head": info.head_block_num, "head_id": info.head_block_id, "p": p,
-                    "audited_p_block_id": audited_p}),
-            )));
+            // A node resyncing from its peers after a crash reads below P for a while: wait, with the lock held.
+            let since = *self.halt_below_p_since.get_or_insert(now);
+            self.check_admission_lock(
+                "the source head is below P (halt branch guard)",
+                None,
+                true,
+            )?;
+            if now.saturating_sub(since) <= timeout_ms {
+                return Ok(HaltBranch::Pending(format!(
+                    "the source head {} is below P = {p} (resyncing?): waiting for it to return",
+                    info.head_block_num
+                )));
+            }
+            return refuse(
+                "halt ceremony: the source head stayed below P after the emptiness audit for \
+                 halt_ceremony.pause_timeout_secs (a branch without the audited block P)",
+                json!({"at": at, "finding": "below_p", "head": info.head_block_num, "head_id": info.head_block_id,
+                    "p": p, "audited_p_block_id": audited_p, "below_for_ms": now.saturating_sub(since)}),
+            );
         }
+        self.halt_below_p_since = None;
         self.journal.evidence(
             self.state,
             json!({"halt_window_changed": {"at": at, "audited_head": known["head_id"], "audited_through": known["through"],
                 "audited_lib": known["lib"], "head": info.head_block_num, "head_id": info.head_block_id,
                 "lib": info.last_irreversible_block_num,
-                "note": "the source's head id or LIB is not the audited branch's: auditing again from the fork point"}}),
+                "note": "the source's head id is not the audited branch's: auditing again from the fork point"}}),
         )?;
         let known_ids = known["ids"].is_array().then_some(&known);
         let rec = match self.halt_branch_audit(cut, &cut_id, known_ids)? {
             Ok(r) => r,
             Err((reason, mut detail)) => {
                 detail["at"] = json!(at);
-                return Ok(Some((reason, detail)));
+                if detail["unreadable"].as_bool() == Some(true) {
+                    let since = *self.halt_unreadable_since.get_or_insert(now);
+                    if now.saturating_sub(since) < self.cfg.rpc_retry_ms() {
+                        return Ok(HaltBranch::Pending(reason));
+                    }
+                    detail["finding"] = json!("unreadable");
+                    return self.halt_unless_accepted(&reason, detail);
+                }
+                if detail["blocks"].is_array() {
+                    detail["finding"] = json!("transaction");
+                    return self.halt_unless_accepted(&reason, detail);
+                }
+                return refuse(&reason, detail);
             }
         };
         if rec["p_block_id"].as_str().map(str::to_lowercase).as_deref() != Some(audited_p.as_str())
         {
-            return Ok(Some((
+            return self.halt_unless_accepted(
                 "halt ceremony: block P was replaced after the emptiness audit (the capture and the confirmations bind \
-                 its audited id)"
-                    .into(),
-                json!({"at": at, "audited_p_block_id": audited_p, "now": rec["p_block_id"]}),
-            )));
+                 its audited id)",
+                json!({"at": at, "finding": "p_replaced", "audited_p_block_id": audited_p, "now": rec["p_block_id"]}),
+            );
         }
-        // Blocks past the audited head: the source is producing after the pause should hold. Re-locked at once; its
-        // voter re-pauses it (a nodeos restart clears the pause), bounded by pause_timeout_secs.
+        // Blocks past the audited head: the source is producing after the pause should hold. Re-locked at once; an
+        // episode opens (journaled), and `halt_production_tick` bounds it on every later call.
         let through = known["through"].as_u64().unwrap_or(0);
         if rec["through"].as_u64().unwrap_or(0) > through {
-            // Measured from the FIRST block seen past the pause in this run, never reset: production that stops and
-            // starts again is not given a fresh timeout each time (fail closed).
-            let now = self.ops.now_ms();
-            let since = *self.halt_producing_since.get_or_insert(now);
-            let timeout_ms = self
-                .cfg
-                .halt_ceremony
-                .as_ref()
-                .map(|hc| hc.pause_timeout_secs.saturating_mul(1000))
-                .unwrap_or(0);
             self.check_admission_lock(
                 "the source produces after the pause (halt branch guard)",
                 None,
                 true,
             )?;
-            if now.saturating_sub(since) > timeout_ms {
-                return Ok(Some((
-                    "halt ceremony: the source keeps producing after the pause (its voter did not re-pause it within \
-                     halt_ceremony.pause_timeout_secs)"
-                        .into(),
-                    json!({"at": at, "audited_through": through, "head": rec["through"],
-                        "producing_for_ms": now.saturating_sub(since)}),
-                )));
+            if self.halt_production_since()?.is_none() {
+                self.halt_producing_since = Some(Some(now));
+                self.journal.evidence(
+                    self.state,
+                    json!({"halt_production_episode": {"started_ms": now, "head": rec["through"],
+                        "note": "the source produces past the audited head: re-locked, left to its voter"}}),
+                )?;
             }
         }
         // Journal the delta only: the fork point, the new head and the ids above the fork.
@@ -6020,7 +6202,138 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         self.journal
             .evidence(self.state, json!({"halt_window_audit": delta}))?;
         self.halt_branch = Some(rec);
+        Ok(HaltBranch::Same)
+    }
+
+    /// The open production episode's start (journaled `halt_production_episode`, closed by `halt_production_closed`),
+    /// loaded from the journal once so an agent restart keeps it. None = no open episode.
+    fn halt_production_since(&mut self) -> Result<Option<u64>, String> {
+        if self.halt_producing_since.is_none() {
+            let text = std::fs::read_to_string(&self.cfg.journal_path).unwrap_or_default();
+            let mut open = None;
+            for v in text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            {
+                if let Some(t) = v["data"]["halt_production_episode"]["started_ms"].as_u64() {
+                    open = Some(t);
+                }
+                if !v["data"]["halt_production_closed"].is_null() {
+                    open = None;
+                }
+            }
+            self.halt_producing_since = Some(open);
+        }
+        Ok(self.halt_producing_since.flatten())
+    }
+
+    /// Every guard call: an open production episode is refused once it lasted `pause_timeout_secs`; it closes (journaled)
+    /// once the producer reports paused and the head has been still for one quiescence window.
+    fn halt_production_tick(
+        &mut self,
+        info: &crate::ops::ChainInfo,
+        timeout_ms: u64,
+        at: &str,
+    ) -> Result<Option<HaltBranch>, String> {
+        let Some(since) = self.halt_production_since()? else {
+            return Ok(None);
+        };
+        let now = self.ops.now_ms();
+        let still_since = match &self.halt_head_still {
+            Some((id, t)) if id.eq_ignore_ascii_case(&info.head_block_id) => *t,
+            _ => {
+                self.halt_head_still = Some((info.head_block_id.clone(), now));
+                now
+            }
+        };
+        let quiet_ms = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .map(|hc| hc.quiescence_ms())
+            .unwrap_or(0);
+        if now.saturating_sub(still_since) >= quiet_ms && matches!(self.read_paused(), Ok(true)) {
+            self.journal.evidence(
+                self.state,
+                json!({"halt_production_closed": {"started_ms": since, "closed_ms": now, "head": info.head_block_num,
+                    "note": "paused again and the head still for one quiescence window"}}),
+            )?;
+            self.halt_producing_since = Some(None);
+            return Ok(None);
+        }
+        if now.saturating_sub(since) > timeout_ms {
+            return Ok(Some(HaltBranch::Refuse(
+                "halt ceremony: the source kept producing past the pause continuously for \
+                 halt_ceremony.pause_timeout_secs (its voter did not re-pause it)"
+                    .into(),
+                json!({"at": at, "finding": "producing", "producing_for_ms": now.saturating_sub(since),
+                    "head": info.head_block_num}),
+            )));
+        }
         Ok(None)
+    }
+
+    /// After ignition a source-side finding the operator accepted (`unhalt --accept-source-finding`) is not refused
+    /// again; any other finding, or one before ignition, is.
+    fn halt_unless_accepted(
+        &mut self,
+        reason: &str,
+        detail: serde_json::Value,
+    ) -> Result<HaltBranch, String> {
+        if self.state == State::Ignited {
+            if let Some(accepted) = journaled_accepted_finding(&self.cfg.journal_path) {
+                if finding_matches(&accepted, &detail) {
+                    if !self.halt_finding_noted {
+                        self.journal.evidence(self.state, json!({"halt_source_finding_accepted_applies": {
+                            "finding": detail, "accepted": accepted,
+                            "note": "accepted by the operator after ignition: not refused again; the lock stays held"}}))?;
+                        self.halt_finding_noted = true;
+                    }
+                    return Ok(HaltBranch::Same);
+                }
+            }
+        }
+        Ok(HaltBranch::Refuse(reason.to_string(), detail))
+    }
+
+    /// A seal-keeping tick's view of the branch: a refusal, or None (on the audited branch, or still pending).
+    #[allow(clippy::type_complexity)]
+    fn halt_branch_guard(
+        &mut self,
+        at: &str,
+    ) -> Result<Option<(String, serde_json::Value)>, String> {
+        Ok(match self.halt_branch_check(at)? {
+            HaltBranch::Refuse(r, d) => Some((r, d)),
+            HaltBranch::Same | HaltBranch::Pending(_) => None,
+        })
+    }
+
+    /// The branch at a decision point (before VERIFIED, chain creation, the manifest step, ignition, on_live): pending
+    /// conditions are waited out with the lock held (each bounded inside `halt_branch_check`); a refusal is returned.
+    #[allow(clippy::type_complexity)]
+    fn halt_branch_settled(
+        &mut self,
+        at: &str,
+    ) -> Result<Option<(String, serde_json::Value)>, String> {
+        let mut noted = false;
+        loop {
+            match self.halt_branch_check(at)? {
+                HaltBranch::Same => return Ok(None),
+                HaltBranch::Refuse(r, d) => return Ok(Some((r, d))),
+                HaltBranch::Pending(why) => {
+                    if !noted {
+                        self.journal.evidence(
+                            self.state,
+                            json!({"halt_branch_pending": {"at": at, "why": why}}),
+                        )?;
+                        noted = true;
+                    }
+                    self.check_admission_lock(at, None, true)?;
+                    self.stop_point()?;
+                    self.ops.sleep_ms(self.cfg.poll_ms.max(1));
+                }
+            }
+        }
     }
 
     /// The halt ceremony's schedule pin against this node's live schedule (`get_producer_schedule`, read up to three
@@ -6052,41 +6365,93 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             let now = self.ops.now_ms();
             let (first, max, n) = self.halt_lag.unwrap_or((now, 0, 0));
             self.halt_lag = Some((first, max.max(lag), n + 1));
+            // Journaled when it starts and whenever the largest lag grows, so a restart keeps the samples.
+            if n == 0 || lag > max {
+                let _ = self.journal.evidence(
+                    self.state,
+                    json!({"halt_lag": {"first_ms": first, "max_lag": max.max(lag), "samples": n + 1}}),
+                );
+            }
         }
+    }
+
+    /// The finality-lag samples journaled since ARM (`halt_lag`), when this process has none yet.
+    fn halt_lag_load(&mut self) {
+        if self.halt_lag.is_some() {
+            return;
+        }
+        let text = std::fs::read_to_string(&self.cfg.journal_path).unwrap_or_default();
+        self.halt_lag = text
+            .lines()
+            .rev()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find_map(|v| {
+                let r = &v["data"]["halt_lag"];
+                Some((
+                    r["first_ms"].as_u64()?,
+                    r["max_lag"].as_u64()?,
+                    r["samples"].as_u64()?,
+                ))
+            });
     }
 
     /// The halt ceremony after ignition, until LIVE: every wait tick keeps the seal (the lock re-asserted after a nodeos
-    /// restart) and holds the source to the audited branch; a transaction or a replaced P HALTS before `on_live`, with
-    /// the lock held. Without the halt ceremony (or before the pause was adopted): a plain sleep.
-    fn halt_post_ignite_wait(&mut self, ms: u64) -> Result<(), String> {
+    /// restart) and holds the source to the audited branch; a refused finding HALTS before `on_live`, with the lock
+    /// held. Returns how long the source-side work took (not the sleep), so the target's progress clock can leave it
+    /// out. Without the halt ceremony (or before the pause was adopted): a plain sleep, and 0.
+    fn halt_post_ignite_wait(&mut self, ms: u64) -> Result<u64, String> {
+        let mut spent = 0;
         if self.halt_froze() && self.pause_adopted {
+            let t0 = self.ops.now_ms();
             self.hold_source_sealed("after ignition, before LIVE")?;
+            spent = self.ops.now_ms().saturating_sub(t0);
         }
         self.ops.sleep_ms(ms);
-        Ok(())
+        Ok(spent)
     }
 
-    /// A branch-guard refusal's reason, with what it means once the target has been ignited.
-    fn halt_guard_reason(&self, reason: &str) -> String {
-        if self.state == State::Ignited {
-            format!(
-                "{reason}. AFTER IGNITION: the target already runs from H's state and nothing was rolled back; writes \
-                 stay frozen and the old chain locked. The operator decides with the fleet: accept the new chain (after \
-                 a fleet-wide decision, `pulse-cutover unhalt --config <file> --i-understand`, then `run`), or the \
-                 documented fleet-wide forced path (stop the voter, then `./cutover.sh abort --force-after-ignite \
-                 --force-stranded --i-understand`)"
-            )
-        } else {
-            reason.to_string()
+    /// A branch-guard refusal's reason, with what it means once the target has been ignited: the three source-side
+    /// findings the operator may accept (`unhalt --accept-source-finding`), and the others.
+    fn halt_guard_reason(&self, reason: &str, detail: &serde_json::Value) -> String {
+        if self.state != State::Ignited {
+            return reason.to_string();
         }
+        let what = match detail["finding"].as_str() {
+            Some("transaction") => format!(
+                "a TRANSACTION on the old chain after H (blocks {}): it is not in the migrated state",
+                detail["blocks"]
+            ),
+            Some("p_replaced") => format!(
+                "block P was REPLACED on the old chain (audited {}, now {})",
+                detail["audited_p_block_id"], detail["now"]
+            ),
+            Some("unreadable") => "the old chain's node could NOT BE READ (stopped, restarted or repointed?)".to_string(),
+            _ => "an old-chain finding that cannot be accepted".to_string(),
+        };
+        let acceptable = matches!(
+            detail["finding"].as_str(),
+            Some("transaction" | "p_replaced" | "unreadable")
+        );
+        format!(
+            "{reason}. AFTER IGNITION ({what}): the target already runs from H's state and nothing was rolled back; writes \
+             stay frozen and the old chain locked. {} Otherwise the documented fleet-wide forced path: stop the voter, \
+             then `./cutover.sh abort --force-after-ignite --force-stranded --i-understand`",
+            if acceptable {
+                "The operator decides with the fleet. To accept exactly this finding and go LIVE (the lock stays held on \
+                 the old chain): `pulse-cutover unhalt --config <file> --accept-source-finding --i-understand`, then \
+                 `pulse-cutover run`."
+            } else {
+                "This finding cannot be accepted."
+            }
+        )
     }
 
     /// `halt_branch_guard` at a decision point: Ok(false) after aborting (a strand before chain creation, a halt after).
     fn halt_branch_ok(&mut self, at: &str) -> Result<bool, String> {
-        match self.halt_branch_guard(at)? {
+        match self.halt_branch_settled(at)? {
             None => Ok(true),
             Some((reason, detail)) => {
-                let reason = self.halt_guard_reason(&reason);
+                let reason = self.halt_guard_reason(&reason, &detail);
                 self.abort(&reason, detail)?;
                 Ok(false)
             }
@@ -6358,9 +6723,21 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         if halt_on {
             self.check_admission_lock("before the burn-off audit", Some(audit_through), true)?;
             match self.halt_branch_audit(cut_height, &snap.head_block_id, None)? {
-                Ok(rec) => {
+                Ok(rec)
+                    if rec["through"].as_u64().unwrap_or(0)
+                        >= rec["p"].as_u64().unwrap_or(u64::MAX)
+                        && rec["p_block_id"].is_string() =>
+                {
                     audit_through = rec["through"].as_u64().unwrap_or(audit_through);
                     halt_branch = Some(rec);
+                }
+                Ok(rec) => {
+                    self.abort(
+                        "halt ceremony: the emptiness audit's branch does not reach block P (its head is below P, or P's \
+                         id is missing)",
+                        json!({"through": rec["through"], "p": rec["p"], "p_block_id": rec["p_block_id"]}),
+                    )?;
+                    return Ok(());
                 }
                 Err((reason, detail)) => {
                     self.abort(&reason, detail)?;
@@ -9522,7 +9899,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     if advanced {
                         last_head = info.map(|i| i.head_block_num).unwrap_or(last_head);
                     }
-                    self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+                    let spent = self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+                    start = start.saturating_add(spent);
+                    last_change = last_change.saturating_add(spent);
                     continue;
                 }
                 self.abort(
@@ -9543,7 +9922,11 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(json!({"sustain_secs": self.cfg.target.live_sustain_secs,
                                  "worst_gap_ms": worst_gap.max(t1.saturating_sub(last_change)), "head_at_end": last_head}));
             }
-            self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+            // The source side's time (the seal and the branch guard) is not a target gap: the target's progress clock
+            // leaves it out.
+            let spent = self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+            start = start.saturating_add(spent);
+            last_change = last_change.saturating_add(spent);
         }
     }
 
@@ -9989,7 +10372,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     break info;
                 }
             }
-            self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+            // The source side's time is not the target's: it does not count against the quorum deadline.
+            let spent = self.halt_post_ignite_wait(self.cfg.poll_ms)?;
+            deadline = deadline.saturating_add(spent);
         };
         self.degraded_cleared("live_gate")?;
         let reached_goal_ts = self.ops.now_ms();

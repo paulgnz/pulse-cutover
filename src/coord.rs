@@ -124,6 +124,11 @@ pub fn validate_event(
                 h.saturating_sub(head)
             ));
         }
+        // The halt ceremony samples the finality lag from ARM to the freeze: the event must leave room for an ARM
+        // that early (the agent refuses a later ARM with the same number).
+        if let Some(problem) = halt_arm_lead_problem(cfg, ev, h, head) {
+            return Err(problem);
+        }
     }
     // rc.23 review #8: a producer-mode event without a roster has no quorum to judge: the fleet gate would
     // count whoever reports, and the resume guard could never tell whether peers can commit without
@@ -387,6 +392,27 @@ pub fn mainnet_binding(cfg: &Config, chain_id: &str) -> Value {
         "declaration_digest": cfg.halt_ceremony.as_ref().and_then(|hc| hc.declaration_digest.as_ref().map(|d| d.to_lowercase())),
         "schedule_version": cfg.halt_ceremony.as_ref().and_then(|hc| hc.schedule_version),
         "schedule_sha256": cfg.halt_ceremony.as_ref().and_then(|hc| hc.schedule_sha256.as_ref().map(|d| d.to_lowercase())),
+    })
+}
+
+/// The halt ceremony: how many blocks before H an ARM must arrive (`HaltCeremony::arm_lead_blocks`, the same number the
+/// agent's ARM check uses), and why `head` is already too late for that. None = in time, or not a halt event.
+pub fn halt_arm_lead_problem(cfg: &Config, ev: &Value, h: u64, head: u64) -> Option<String> {
+    let hc = cfg.halt_ceremony.as_ref()?;
+    ev.get("stop_height").filter(|v| !v.is_null())?;
+    let lead = ev["freeze_lead_blocks"]
+        .as_u64()
+        .unwrap_or(cfg.ceremony.freeze_lead_blocks);
+    let needed = hc.arm_lead_blocks(lead);
+    (h < head.saturating_add(needed)).then(|| {
+        format!(
+            "H {h} is only {} blocks ahead of head {head}: the halt ceremony samples the finality lag for \
+             halt_ceremony.lag_window_ms = {} ms between ARM and the freeze, so ARM needs at least {needed} blocks of \
+             lead (freeze lead {lead} + the window + {} blocks of tolerance); publish an event with a later H",
+            h.saturating_sub(head),
+            hc.lag_window(),
+            crate::config::LAG_TOLERANCE_BLOCKS
+        )
     })
 }
 
@@ -1381,7 +1407,9 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                     .parent()
                     .unwrap_or(Path::new("."))
                     .join(format!("confirm-{id}"));
-                let missed = head.is_some_and(|x| *h < x + co.min_lead_blocks / 2);
+                let halt_late = head.and_then(|x| halt_arm_lead_problem(cfg, &accepted_ev, *h, x));
+                let missed =
+                    head.is_some_and(|x| *h < x + co.min_lead_blocks / 2) || halt_late.is_some();
                 if let Err(why) = &fresh {
                     note(&format!("ignoring arm for {id}: {why}"), &mut last_note);
                 } else if is_tombstoned(cfg, id) {
@@ -1392,7 +1420,10 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                 } else if missed {
                     // The window is gone for good (H too close to, or behind, the head): a terminal
                     // decision, recorded and reported, not a loop that re-reads the same ARM forever.
-                    let why = format!("ARM for {id} missed its window: H {h} is too close to head {head:?} (needs {} blocks of lead)", co.min_lead_blocks / 2);
+                    let why = match &halt_late {
+                        Some(p) => format!("ARM for {id} missed its window: {p}"),
+                        None => format!("ARM for {id} missed its window: H {h} is too close to head {head:?} (needs {} blocks of lead)", co.min_lead_blocks / 2),
+                    };
                     record_tombstone(cfg, id, "missed", &why);
                     write_state(
                         cfg,
@@ -1660,6 +1691,29 @@ mod tests {
         "[halt_ceremony]\ncapture_dir = \"/cap\"\nconfirmations_dir = \"/conf\"\nmin_stop_window_blocks = 50\n";
 
     #[test]
+    fn halt_await_and_the_agent_agree_on_how_late_arm_may_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = halt_event_cfg(dir.path(), "h.toml", HALT_SECTION);
+        let ev = json!({"type": "event", "network": "testnet", "event_id": "e1", "h": 1000, "stop_height": 1700,
+            "declaration_digest": "dd".repeat(32), "schedule_version": 7, "schedule_sha256": "5c".repeat(32)});
+        // 21 producers by default: one round of 126 s = 252 blocks, + freeze lead 24 + 2 = 278 blocks.
+        let needed = halt.halt_ceremony.as_ref().unwrap().arm_lead_blocks(24);
+        assert_eq!(needed, 278);
+        let e = validate_event(&ev, &halt, "testnet", Some(1000 - 277), 10).unwrap_err();
+        assert!(e.contains("at least 278 blocks of lead"), "{e}");
+        assert_eq!(
+            validate_event(&ev, &halt, "testnet", Some(1000 - 278), 10),
+            Ok(1000)
+        );
+        // The ARM check uses the same function: in time at 278 blocks, missed at 277.
+        assert!(halt_arm_lead_problem(&halt, &ev, 1000, 1000 - 278).is_none());
+        assert!(halt_arm_lead_problem(&halt, &ev, 1000, 1000 - 277).is_some());
+        // Without the halt ceremony nothing changes.
+        let plain = halt_event_cfg(dir.path(), "p.toml", "");
+        assert!(halt_arm_lead_problem(&plain, &ev, 1000, 999).is_none());
+    }
+
+    #[test]
     fn halt_event_needs_a_valid_signed_stop_height_on_a_halt_ceremony_node() {
         let dir = tempfile::tempdir().unwrap();
         let halt = halt_event_cfg(dir.path(), "h.toml", HALT_SECTION);
@@ -1773,16 +1827,44 @@ mod tests {
         assert!(mainnet_binding(&plain, "aa")["stop_height"].is_null());
     }
 
+    /// Read one HTTP request completely (headers, then the body by content-length) before answering, so the client is
+    /// never reset while still sending.
+    fn read_whole_request(c: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut got: Vec<u8> = vec![];
+        let mut buf = [0u8; 1024];
+        loop {
+            let Ok(n) = c.read(&mut buf) else { return };
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
     /// One-shot local HTTP server answering every request with `body` (a nodeos stand-in; no network).
     fn serve_json(body: Value, requests: usize) -> String {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
             for _ in 0..requests {
                 let Ok((mut c, _)) = l.accept() else { return };
-                let mut buf = [0u8; 4096];
-                let _ = c.read(&mut buf);
+                read_whole_request(&mut c);
                 let b = body.to_string();
                 let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
             }
@@ -1792,14 +1874,13 @@ mod tests {
 
     /// A local HTTP server that answers the first `failures` requests with HTTP 500, then `body` once.
     fn serve_json_after_failures(body: Value, failures: usize) -> String {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
             for i in 0..=failures {
                 let Ok((mut c, _)) = l.accept() else { return };
-                let mut buf = [0u8; 4096];
-                let _ = c.read(&mut buf);
+                read_whole_request(&mut c);
                 let (status, b) = if i < failures {
                     ("500 Internal Server Error", "{}".to_string())
                 } else {
@@ -1821,7 +1902,9 @@ mod tests {
             .unwrap()
             .sha256_hex()
             .unwrap();
-        let a = ureq::AgentBuilder::new().build();
+        // No connection pool: the stub closes every connection (a pooled stream reset on a closed socket can panic in
+        // ureq 2.x when the body is read).
+        let a = ureq::AgentBuilder::new().max_idle_connections(0).build();
         let ev = json!({"stop_height": 1060, "schedule_version": 7, "schedule_sha256": pin});
         let cfg_for = |url: &str, name: &str| {
             let mut c = halt_event_cfg(dir.path(), name, HALT_SECTION);

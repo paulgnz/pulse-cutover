@@ -861,6 +861,9 @@ fn default_halt_pause_timeout() -> u64 {
 }
 /// One producer's turn: 12 blocks of 500 ms.
 pub const PRODUCER_TURN_MS: u64 = 12 * 500;
+/// The finality-lag sampling tolerance, in blocks of 500 ms: ARM must leave this much more than the window, and the freeze
+/// accepts a sampled span this much shorter than it (blocks arrive a little faster or slower than 500 ms).
+pub const LAG_TOLERANCE_BLOCKS: u64 = 2;
 fn default_voter_check_timeout() -> u64 {
     120
 }
@@ -875,6 +878,15 @@ fn default_lag_margin_blocks() -> u64 {
 }
 
 impl HaltCeremony {
+    /// How many blocks before H an ARM must arrive so the finality lag can be sampled over `lag_window` before the
+    /// freeze: the freeze lead, the window in 500 ms blocks, and 2 blocks of tolerance (the freeze accepts a span up to
+    /// those 2 blocks short of the window). `await` and the agent's ARM check use the same number.
+    pub fn arm_lead_blocks(&self, freeze_lead_blocks: u64) -> u64 {
+        freeze_lead_blocks
+            .saturating_add(self.lag_window().div_ceil(500))
+            .saturating_add(LAG_TOLERANCE_BLOCKS)
+    }
+
     /// The finality-lag sampling window: `lag_window_ms`, or one full schedule round.
     pub fn lag_window(&self) -> u64 {
         self.lag_window_ms

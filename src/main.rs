@@ -69,7 +69,12 @@ EXAMPLES
   ./cutover.sh --manifest ceremony.json     # the friendly wrapper";
 
 const HELP_UNHALT: &str = "\
-pulse-cutover unhalt --config ceremony.toml --i-understand
+pulse-cutover unhalt --config ceremony.toml --i-understand [--accept-source-finding]
+
+--accept-source-finding (the halt ceremony, a HALT after ignition only): the operator accepts exactly the old-chain
+finding the halt recorded (a transaction after H with its blocks, ids and counts; a replaced block P with its new id;
+or an old-chain node that cannot be read), after a fleet-wide decision. It is journaled with the finding; the next
+`run` goes on to LIVE with the admission lock still held on the old chain, and HALTS again on any OTHER finding.
 
 A HALTED journal is sealed: ignition may have started on this node, so the agent
 refused to continue or roll back on its own. After the coordinator has made the
@@ -749,6 +754,15 @@ fn cmd_unhalt(args: &[String]) -> Result<(), String> {
     let who = std::env::var("SUDO_USER")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "unknown".into());
+    if flag(args, "--accept-source-finding") {
+        let finding = pulse_cutover::machine::halted_source_finding(&cfg.journal_path, back)?;
+        journal.evidence(
+            state::State::Halted,
+            serde_json::json!({"halt_source_finding_accepted": finding, "by": who,
+                "note": "the operator accepts exactly this old-chain finding after ignition; the lock stays held"}),
+        )?;
+        println!("accepted the old-chain finding: {finding}");
+    }
     journal.evidence(
         state::State::Halted,
         serde_json::json!({"unhalted_by": who, "returning_to": back.as_str()}),

@@ -173,6 +173,26 @@ struct World {
     /// Once the journal contains `.0`: every other get_info reports LIB `.1` blocks further behind (a lag that varies
     /// across a producer round).
     lag_wobble: RefCell<Option<(&'static str, u64, u64)>>,
+    /// Once the journal contains `.0`: every get_info takes `.1` ms of the simulated clock (a slow source).
+    info_cost_after: RefCell<Option<(&'static str, u64)>>,
+    /// Once the journal contains `.0`: at each listed time (simulated ms after the marker was first seen) the producer is
+    /// unpaused for 3 head reads and makes one block (a nodeos restart the voter re-pauses).
+    unpause_bursts: RefCell<Option<(&'static str, Vec<u64>)>>,
+    /// Written once the bursts' clock passes `.0` ms: the file `.1` with `.2` (a confirmation that arrives late).
+    write_after_bursts: RefCell<Option<(u64, PathBuf, String)>>,
+    burst_base: Cell<u64>,
+    reunpause_at: Cell<u64>,
+    /// Once the journal contains `.0`: get_info reports LIB `.1` blocks further behind (LIB going backwards).
+    lib_drop_at: RefCell<Option<(&'static str, u64)>>,
+    /// Once the journal contains `.0`: every get_info fails with this (non-transient) error.
+    info_error_after: RefCell<Option<(&'static str, &'static str)>>,
+    /// Once the journal contains `.0`: the head reads P - 1 for `.1` head reads (a node resyncing), then is back.
+    resync_at: RefCell<Option<(&'static str, u64)>>,
+    resync_left: Cell<u64>,
+    /// A stop is requested once the journal contains this (once).
+    stop_on_marker: RefCell<Option<&'static str>>,
+    /// `stop_on_hold` fires once the journal holds more lock holds than this (a re-run on a journal that held before).
+    hold_baseline: Cell<usize>,
     /// What the voter writes to its out_file once restarted with a platform id (None: its own good confirmation).
     voter_writes: RefCell<Option<Value>>,
     /// The source's get_producer_schedule answer (None: H's schedule active, nothing staged). The `Value` is set
@@ -244,6 +264,17 @@ impl World {
             slow_production: Cell::new(false),
             drop_lock_at: RefCell::new(None),
             lag_wobble: RefCell::new(None),
+            info_cost_after: RefCell::new(None),
+            unpause_bursts: RefCell::new(None),
+            write_after_bursts: RefCell::new(None),
+            burst_base: Cell::new(0),
+            reunpause_at: Cell::new(0),
+            lib_drop_at: RefCell::new(None),
+            info_error_after: RefCell::new(None),
+            resync_at: RefCell::new(None),
+            resync_left: Cell::new(0),
+            stop_on_marker: RefCell::new(None),
+            hold_baseline: Cell::new(0),
             voter_writes: RefCell::new(None),
             live_schedule: RefCell::new(None),
             schedule_change_at: Cell::new(0),
@@ -291,6 +322,35 @@ impl World {
             return pulse_cutover::upstream::pack_signed_block(&b).unwrap().id;
         }
         b["id"].as_str().unwrap().to_string()
+    }
+
+    /// The source's get_info as the node answers it: a resync reads below P, a LIB drop reads LIB lower.
+    fn source_view(&self, head: u64) -> ChainInfo {
+        let head = if self.resync_left.get() > 0 {
+            self.resync_left.set(self.resync_left.get() - 1);
+            P - 1
+        } else {
+            let due = self.resync_at.borrow().filter(|(m, _)| self.journal_has(m));
+            if let Some((_, n)) = due {
+                *self.resync_at.borrow_mut() = None;
+                self.resync_left.set(n);
+                P - 1
+            } else {
+                head
+            }
+        };
+        let resyncing = head != self.head.get();
+        let mut i = self.info(head);
+        if resyncing {
+            // A restarted node keeps its LIB (P - 2 here, as audited with no overshoot).
+            i.last_irreversible_block_num = P - 2;
+        }
+        if let Some((m, d)) = *self.lib_drop_at.borrow() {
+            if self.journal_has(m) {
+                i.last_irreversible_block_num = i.last_irreversible_block_num.saturating_sub(d);
+            }
+        }
+        i
     }
 
     fn info(&self, head: u64) -> ChainInfo {
@@ -389,6 +449,47 @@ impl halt::PairSource for World {
 
 impl ChainOps for World {
     fn source_info(&self) -> Result<ChainInfo, String> {
+        let stop_due = self.stop_on_marker.borrow().filter(|m| self.journal_has(m));
+        if stop_due.is_some() {
+            *self.stop_on_marker.borrow_mut() = None;
+            pulse_cutover::stop::request_for_this_thread();
+        }
+        if let Some((m, ms)) = *self.info_cost_after.borrow() {
+            if self.journal_has(m) {
+                self.now.set(self.now.get() + ms);
+            }
+        }
+        // Unpause bursts: a restart clears the pause, the producer makes one block, the voter re-pauses it.
+        let bursts = self.unpause_bursts.borrow().clone();
+        if let Some((m, at)) = bursts {
+            if self.journal_has(m) {
+                if self.burst_base.get() == 0 {
+                    self.burst_base.set(self.now.get().max(1));
+                }
+                let k = self.now.get().saturating_sub(self.burst_base.get());
+                let due = at.iter().position(|t| k >= *t);
+                let late = self.write_after_bursts.borrow().clone();
+                if let Some((t, path, text)) = late {
+                    if k >= t {
+                        std::fs::write(&path, text).unwrap();
+                        *self.write_after_bursts.borrow_mut() = None;
+                    }
+                }
+                if let Some(i) = due {
+                    let mut rest = at.clone();
+                    rest.remove(i);
+                    *self.unpause_bursts.borrow_mut() = Some((m, rest));
+                    self.paused.set(false);
+                    self.head.set(self.head.get() + 1);
+                    self.reunpause_at.set(self.infos.get() + 3);
+                } else if self.reunpause_at.get() != 0
+                    && self.infos.get() >= self.reunpause_at.get()
+                {
+                    self.paused.set(true);
+                    self.reunpause_at.set(0);
+                }
+            }
+        }
         if self.fires(&self.info_outage) {
             return Err("http://mock/v1/chain/get_info: connection refused".into());
         }
@@ -400,9 +501,14 @@ impl ChainOps for World {
         }
         if self.stop_on_hold.get()
             && std::fs::read_to_string(self.dir.join("journal.jsonl"))
-                .is_ok_and(|j| j.contains("halt_holding_lock"))
+                .is_ok_and(|j| j.matches("halt_holding_lock").count() > self.hold_baseline.get())
         {
             pulse_cutover::stop::request_for_this_thread();
+        }
+        if let Some((m, e)) = *self.info_error_after.borrow() {
+            if self.journal_has(m) {
+                return Err(format!("http://mock/v1/chain/get_info: {e}"));
+            }
         }
         self.produce();
         let journal = std::fs::read_to_string(self.dir.join("journal.jsonl")).unwrap_or_default();
@@ -447,6 +553,9 @@ impl ChainOps for World {
             *self.keep_producing_at.borrow_mut() = None;
             self.overshoot.set(1_000_000);
             self.slow_production.set(true);
+            // A nodeos restart cleared the pause and the voter does not re-pause it.
+            self.voter_on.set(false);
+            self.paused.set(false);
         }
         if self.reorg_after_audit.get() && journal.contains("halt_window_audit") {
             self.reorg_after_audit.set(false);
@@ -458,7 +567,7 @@ impl ChainOps for World {
                 *self.capture_err.borrow_mut() = Some(e);
             }
         }
-        Ok(self.info(self.head.get()))
+        Ok(self.source_view(self.head.get()))
     }
     fn source_block_id(&self, block_num: u64) -> Result<(String, String), String> {
         Ok((self.block_id(block_num), "2024-01-01T00:00:00.000".into()))
@@ -2859,7 +2968,11 @@ fn halt_a_head_that_falls_below_p_after_the_audit_never_forgets_p() {
         "never ignited"
     );
     let (reason, _) = halt_reason(&cfg);
-    assert!(reason.contains("fell below P"), "{reason}");
+    // A shorter branch below P on another fork moves LIB back too: refused either way, never accepted.
+    assert!(
+        reason.contains("below P") || reason.contains("LIB went backwards"),
+        "{reason}"
+    );
     assert_eq!(*w.whitelist.borrow(), sentinel());
 }
 
@@ -2933,7 +3046,7 @@ fn halt_production_after_the_pause_is_bounded_and_journaled_as_deltas() {
     run_to_halt(&cfg, &w);
     let (reason, _) = halt_reason(&cfg);
     assert!(
-        reason.contains("keeps producing after the pause"),
+        reason.contains("kept producing past the pause continuously"),
         "{reason}"
     );
     assert!(!w.hooks.borrow().contains(&"IGNITE".to_string()));
@@ -3077,4 +3190,257 @@ fn halt_lag_settings_are_validated_profiled_and_bound_and_the_lock_is_required()
     let b = cfg.halt_binding();
     assert_eq!(b["lag_window_ms"], json!(1000));
     assert_eq!(b["lag_margin_blocks"], json!(2));
+}
+
+fn unhalt_cli(cfg_path: &Path, accept: bool) -> std::process::Output {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pulse-cutover"));
+    c.args(["unhalt", "--config"])
+        .arg(cfg_path)
+        .arg("--i-understand");
+    if accept {
+        c.arg("--accept-source-finding");
+    }
+    c.output().unwrap()
+}
+
+#[test]
+fn halt_an_accepted_post_ignition_finding_goes_live_and_another_halts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("\"state\":\"IGNITED\"", P + 1, Some(P + 2)));
+    run_to_halt(&cfg, &w);
+    let (reason, _) = halt_reason(&cfg);
+    assert!(
+        reason.contains("TRANSACTION on the old chain")
+            && reason.contains("--accept-source-finding"),
+        "{reason}"
+    );
+    // A plain unhalt does not accept it: the next run halts again on the same finding.
+    let out = unhalt_cli(&dir.path().join("ceremony.toml"), false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.hold_baseline.set(1);
+    run_to_halt(&cfg, &w);
+    // The explicit decision, journaled with the finding: LIVE, the lock still held on the old chain.
+    let out = unhalt_cli(&dir.path().join("ceremony.toml"), true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let accepted = entries(&cfg)
+        .into_iter()
+        .find_map(|v| v["data"].get("halt_source_finding_accepted").cloned())
+        .unwrap();
+    assert_eq!(accepted["finding"], "transaction");
+    assert_eq!(accepted["blocks"][0]["block"], json!(P + 2));
+    w.hold_baseline.set(usize::MAX);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    assert_eq!(
+        *w.whitelist.borrow(),
+        sentinel(),
+        "the old chain stays locked"
+    );
+}
+
+#[test]
+fn halt_an_unreadable_source_after_ignition_halts_with_an_accept_path_not_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    *w.info_error_after.borrow_mut() = Some(("\"state\":\"IGNITED\"", "connection refused"));
+    run_to_halt(&cfg, &w);
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(reason.contains("could NOT BE READ"), "{reason}");
+    assert_eq!(detail["finding"], "unreadable");
+    let out = unhalt_cli(&dir.path().join("ceremony.toml"), true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.hold_baseline.set(usize::MAX);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+}
+
+#[test]
+fn halt_a_slow_source_after_ignition_is_not_a_stalled_target() {
+    // After ignition every source read takes 30 s of the clock, longer than live_max_gap_secs (20): the target keeps
+    // producing all the while, so the sustain window must not see a gap.
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    *w.info_cost_after.borrow_mut() = Some(("\"state\":\"IGNITED\"", 30_000));
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    assert!(!journal_has(&cfg, "live_stall"));
+}
+
+#[test]
+fn halt_brief_unpaused_episodes_far_apart_do_not_add_up() {
+    // Two nodeos restarts after the pause, each re-paused by the voter within a few reads, far more than
+    // pause_timeout_secs apart: each episode closes; the round is healthy.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 20;
+    cfg.halt_ceremony
+        .as_mut()
+        .unwrap()
+        .confirmations_timeout_secs = 3600;
+    let w = World::new(dir.path());
+    w.overshoot.set(3);
+    drop_confirmations(&w, &["bp1", "bp2"]);
+    let full = confirmation(&w, "bp3").to_string();
+    let path = dir.path().join("confirmations/bp3.json");
+    // Bursts 1 s and 45 s after the second voter feed (44 s apart, pause_timeout_secs 20); bp3 arrives at 60 s.
+    *w.write_after_bursts.borrow_mut() = Some((60_000, path, full));
+    *w.unpause_bursts.borrow_mut() = Some(("halt_voter_platform_fed", vec![1_000, 45_000]));
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let opened = entries(&cfg)
+        .iter()
+        .filter(|v| !v["data"]["halt_production_episode"].is_null())
+        .count();
+    let closed = entries(&cfg)
+        .iter()
+        .filter(|v| !v["data"]["halt_production_closed"].is_null())
+        .count();
+    assert_eq!((opened, closed), (2, 2), "two episodes, each closed");
+}
+
+#[test]
+fn halt_an_open_production_episode_survives_an_agent_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 40;
+    cfg.halt_ceremony
+        .as_mut()
+        .unwrap()
+        .confirmations_timeout_secs = 3600;
+    let w = World::new(dir.path());
+    w.overshoot.set(3);
+    *w.keep_producing_at.borrow_mut() = Some("halt_voter_platform_fed");
+    // The agent is stopped right after the episode opened, then restarted: the journaled start is kept, so the
+    // continuous production is refused 40 s after it began, not 40 s after the restart.
+    *w.stop_on_marker.borrow_mut() = Some("halt_production_episode");
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().contains(pulse_cutover::stop::STOPPED));
+    run_to_halt(&cfg, &w);
+    let (reason, _) = halt_reason(&cfg);
+    assert!(
+        reason.contains("kept producing past the pause continuously"),
+        "{reason}"
+    );
+    let started = entries(&cfg)
+        .iter()
+        .filter(|v| !v["data"]["halt_production_episode"].is_null())
+        .count();
+    assert_eq!(
+        started, 1,
+        "the restarted agent kept the episode it found in the journal"
+    );
+}
+
+#[test]
+fn halt_a_node_resyncing_below_p_is_waited_for_with_the_lock_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    w.overshoot.set(0);
+    // After VERIFIED the node reads P - 1 for 40 head reads (a crash and resync), then is back at the same P.
+    *w.resync_at.borrow_mut() = Some(("halt_voter_fed", 40));
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    assert!(journal_has(&cfg, "halt_branch_pending"), "it waited");
+}
+
+#[test]
+fn halt_lib_going_backwards_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    *w.lib_drop_at.borrow_mut() = Some(("halt_voter_fed", 5));
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(
+        st["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("LIB went backwards"),
+        "{st}"
+    );
+}
+
+#[test]
+fn halt_a_source_answering_with_an_error_is_labelled_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    *w.info_error_after.borrow_mut() = Some(("halt_voter_fed", "HTTP 400: bad request"));
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    let r = st.to_string();
+    assert!(r.contains("answered with an error (not retried)"), "{r}");
+    assert!(!r.contains("after the source read retries"), "{r}");
+}
+
+#[test]
+fn halt_lag_samples_survive_a_restart_inside_the_window() {
+    // The agent is stopped while ARMED, after some samples, and restarted: the journaled samples keep the window.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    w.stop_after_infos.set(6);
+    w.stop_on_hold.set(false);
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().starts_with(pulse_cutover::stop::STOPPED));
+    assert!(journal_has(&cfg, "halt_lag"));
+    w.stop_after_infos.set(0);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    // Every sample record, before and after the restart, counts from the same first sample (ARM's).
+    let firsts: Vec<u64> = entries(&cfg)
+        .iter()
+        .filter_map(|v| v["data"]["halt_lag"]["first_ms"].as_u64())
+        .collect();
+    assert!(!firsts.is_empty());
+    assert!(firsts.iter().all(|f| *f == firsts[0]), "{firsts:?}");
+}
+
+#[test]
+fn halt_a_node_that_stays_below_p_is_refused_after_the_pause_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 10;
+    w.overshoot.set(0);
+    *w.resync_at.borrow_mut() = Some(("halt_voter_fed", u64::MAX));
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(
+        st["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("stayed below P"),
+        "{st}"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+}
+
+#[test]
+fn halt_the_first_audit_must_reach_p() {
+    // Right after the voter's pause is adopted, the node reads below P for a few head reads (it restarted): the first
+    // audit's branch does not reach P and the round strands instead of journaling a branch without P.
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("never", 0, None));
+    w.overshoot.set(0);
+    *w.resync_at.borrow_mut() = Some(("halt_voter_pause", 5));
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(
+        st["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not reach block P"),
+        "{st}"
+    );
+    assert!(transition(&cfg, "SNAPSHOTTED").is_none());
 }
