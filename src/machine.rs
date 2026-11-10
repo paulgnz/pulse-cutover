@@ -183,6 +183,9 @@ pub struct Machine<'a, O: ChainOps> {
     armed_halt_unrecorded: bool,
     /// The operator asked to adopt the config's halt binding for such a journal (`--adopt-halt-binding`).
     adopt_halt: bool,
+    /// The halt ceremony: this abort could not confirm the voter stopped (why); the rollback that follows is recorded as
+    /// incomplete, never as done, so a later `rollback` stops it again.
+    halt_voter_stop_failed: Option<String>,
 }
 
 /// What `pulse-cutover rollback` did. `failed` lists every step that did not succeed; the
@@ -857,6 +860,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             forced_release: false,
             armed_halt_unrecorded: recovered.armed_halt_unrecorded,
             adopt_halt: false,
+            halt_voter_stop_failed: None,
         }
     }
 
@@ -3626,20 +3630,44 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
         // The halt ceremony: a rollback ends the round, so the voter is stopped first on every rollback path (left
         // running it pauses the producer at P once the declaration finalizes, with no ceremony behind it).
-        if self.cfg.halt_ceremony.is_some() {
-            let stopped = self.halt_stop_voter(json!({}))?;
-            notes.push(format!(
-                "halt ceremony: this producer's voter was stopped first ({}); stop the voters on every other host too",
-                stopped["halt_voter_stop"]
-            ));
-        }
         // Intent first: if this rollback dies before its ABORTED transition, a later `run` must not
         // resume the ceremony (see `rollback_pending`); re-running `rollback` finishes the job.
+        // The halt ceremony: the intent is journaled BEFORE the voter stop (a side effect of this rollback), so a crash
+        // after the stop replays as a pending rollback, never as a live ceremony.
         self.journal.evidence(
             self.state,
             json!({"rollback_requested": true, "force_after_ignite": force && past}),
         )?;
         self.rollback_pending = true;
+        if self.cfg.halt_ceremony.is_some() {
+            // From here on the voter may be stopped: the intent can no longer be cancelled, only finished.
+            self.mark_step("halt_voter_stop_started")?;
+            let (stopped, failure) = self.halt_stop_voter(json!({}))?;
+            if let Some(why) = failure {
+                // A required step: nothing else is done (the lock, the pause and the edge freeze stay as they are),
+                // and the rollback is not reported done.
+                self.journal.evidence(
+                    self.state,
+                    json!({"rollback_blocked": "the voter could not be confirmed stopped", "error": why}),
+                )?;
+                return Ok(RollbackOutcome {
+                    state: self.state,
+                    failed: vec![format!(
+                        "the voter could not be confirmed stopped ({why}). Nothing else was changed: the admission \
+                         lock, the pause and the edge freeze are as they were, and the rollback is still pending \
+                         (`run` refuses). Stop the voter by hand (e.g. `systemctl stop xpr-cutover-voter`, then \
+                         check it is inactive), then re-run this `pulse-cutover rollback`. Journal: {}",
+                        self.journal.path().display()
+                    )],
+                    notes,
+                    already: false,
+                });
+            }
+            notes.push(format!(
+                "halt ceremony: this producer's voter was stopped first ({}); stop the voters on every other host too",
+                stopped["halt_voter_stop"]
+            ));
+        }
         if release_pending {
             let episode = self.current_episode().max(1);
             self.journal.evidence(self.state, json!({"side_effect": "external_pause_release", "episode": episode,
@@ -3762,10 +3790,11 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
         // The halt ceremony: stop the voter first (left running it pauses the producer at P once the declaration
         // finalizes, with no ceremony behind it); past the freeze, never an automatic resume or reopen.
-        let detail = self.halt_stop_voter(detail)?;
+        let (detail, voter_failure) = self.halt_stop_voter(detail)?;
         if self.halt_froze() {
             return self.strand(reason, detail, HALT_STRAND_WHY);
         }
+        self.halt_voter_stop_failed = voter_failure;
         // rc.31 (review fix 1, early abort on): ending the event before VERIFIED leaves a local exit tombstone outside the
         // run directory, written before the exit is reported: a fresh journal on this box can never re-ARM the event.
         if self.early_abort_on()
@@ -4582,6 +4611,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     ) -> Result<(Vec<String>, Vec<String>), String> {
         self.journal.error(self.state, reason, detail.clone())?;
         let mut failed: Vec<String> = vec![];
+        if let Some(why) = self.halt_voter_stop_failed.take() {
+            failed.push(format!(
+                "the voter could not be confirmed stopped ({why}): stop it by hand (and check it is stopped), then \
+                 re-run `pulse-cutover rollback`; left running it pauses this producer at P"
+            ));
+        }
         let mut notes: Vec<String> = vec![];
         let mut rollback = json!({"reason": reason, "auto_rollback": self.cfg.target.auto_rollback, "rollback_performed": perform});
         if let Some(obj) = detail.as_object() {
@@ -6725,15 +6760,19 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
     }
 
-    /// The halt ceremony, on every abort: stop this producer's voter before anything else (`voter_stop_cmd`, then
-    /// `voter_stopped_cmd` when set). Never fatal: the outcome is added to the abort's detail and journaled.
+    /// The halt ceremony, on every abort and rollback: stop this producer's voter before anything else
+    /// (`voter_stop_cmd`, then `voter_stopped_cmd` when set). The outcome is added to the detail and journaled; the
+    /// second value is why the voter is NOT known stopped (the stop command or the stopped check failed), None when it
+    /// is, or when no stop command is configured (the outcome then says to stop it by hand). The caller decides: a
+    /// rollback refuses to go on, an abort records its rollback as incomplete, a strand names it.
     fn halt_stop_voter(
         &mut self,
         mut detail: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<(serde_json::Value, Option<String>), String> {
         let Some(hc) = self.cfg.halt_ceremony.clone() else {
-            return Ok(detail);
+            return Ok((detail, None));
         };
+        let mut failure = None;
         let outcome = match hc.voter_stop_cmd.as_deref() {
             None => {
                 json!({"stopped": "not configured (halt_ceremony.voter_stop_cmd): STOP THE VOTER BY HAND, or it \
@@ -6747,14 +6786,18 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 let stop = self.halt_cmd(cmd, self.hook_timeout_ms(), false)?;
                 let verified = match hc.voter_stopped_cmd.as_deref() {
                     Some(check) if stop.is_ok() => {
-                        json!(format!(
-                            "{:?}",
-                            self.halt_cmd(check, self.hook_timeout_ms(), false)?
-                        ))
+                        let checked = self.halt_cmd(check, self.hook_timeout_ms(), false)?;
+                        if let Err(e) = &checked {
+                            failure = Some(format!("voter_stopped_cmd `{check}` failed: {e}"));
+                        }
+                        json!(format!("{checked:?}"))
                     }
                     Some(_) => json!("not checked: the stop command failed"),
                     None => json!("not checked (no voter_stopped_cmd)"),
                 };
+                if let Err(e) = &stop {
+                    failure = Some(format!("voter_stop_cmd `{cmd}` failed: {e}"));
+                }
                 json!({"stop": format!("{stop:?}"), "verified_stopped": verified})
             }
         };
@@ -6765,7 +6808,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         } else {
             detail = json!({"detail": detail, "halt_voter_stop": outcome});
         }
-        Ok(detail)
+        Ok((detail, failure))
     }
 
     /// The halt ceremony, after VERIFIED: write this node's OWN checkpoint sha256 (journaled at VERIFIED) and the

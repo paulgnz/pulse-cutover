@@ -131,6 +131,8 @@ struct World {
     voter_never_signs: Cell<bool>,
     /// Every halt ceremony command starts with a nodeos restart that drops the lock.
     drop_lock_on_cmd: Cell<bool>,
+    /// `stop-voter`: 0 = stops the voter, 1 = fails (the voter keeps running), 2 = stops it and the agent dies.
+    voter_stop: Cell<u8>,
     /// A SIGTERM arrives while this command runs.
     stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
@@ -178,6 +180,7 @@ impl World {
             restart_after_creation: Cell::new(0),
             voter_never_signs: Cell::new(false),
             drop_lock_on_cmd: Cell::new(false),
+            voter_stop: Cell::new(0),
             stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
@@ -419,6 +422,16 @@ impl ChainOps for World {
                     confirmation(self, "bp1").to_string(),
                 )
                 .unwrap();
+            }
+        }
+        if cmd == "stop-voter" {
+            match self.voter_stop.get() {
+                1 => return Err("exit status 1: Failed to stop xpr-cutover-voter.service".into()),
+                2 => {
+                    self.events.borrow_mut().push("crash".into());
+                    panic!("CRASH-INJECTED: the agent died right after the voter stopped");
+                }
+                _ => {}
             }
         }
         if cmd.contains("fake-") {
@@ -1990,4 +2003,137 @@ fn halt_the_example_manifest_templates_need_no_hand_editing() {
             );
         }
     }
+}
+
+fn journal_has(cfg: &Config, key: &str) -> bool {
+    entries(cfg).iter().any(|v| !v["data"][key].is_null())
+}
+
+#[test]
+fn halt_a_rollback_whose_voter_stop_fails_changes_nothing_and_is_not_done() {
+    // STRANDED (the voter never paused; the lock is held), then a forced rollback whose voter stop fails.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 5;
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    run_to_stop(&cfg, &w);
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+    let hooks_before = w.hooks.borrow().len();
+    w.voter_stop.set(1);
+    let (state, failed) = rollback(&cfg, &w, true).unwrap();
+    assert_eq!(state, State::Stranded, "nothing moved");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("could not be confirmed stopped")
+            && failed[0].contains("Stop the voter by hand"),
+        "{failed:?}"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel(), "the lock stays held");
+    assert_eq!(w.resumes.get(), 0);
+    assert_eq!(
+        w.hooks.borrow()[hooks_before..].to_vec(),
+        ["stop-voter"],
+        "nothing but the voter stop ran"
+    );
+    assert!(!journal_has(&cfg, "rollback_done"), "never reported done");
+    assert!(journal_has(&cfg, "rollback_blocked"));
+    // The rollback is pending: `run` refuses to carry the ceremony on.
+    let e = run(&cfg, &w).unwrap_err();
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(e.contains("did not finish"), "{e}");
+    // Once the voter can be stopped, the same rollback completes.
+    w.voter_stop.set(0);
+    assert_eq!(rollback(&cfg, &w, true), Ok((State::Aborted, vec![])));
+    assert!(journal_has(&cfg, "rollback_done"));
+    assert_eq!(*w.whitelist.borrow(), Vec::<String>::new());
+}
+
+#[test]
+fn halt_a_rollback_before_the_freeze_whose_voter_stop_fails_is_not_done() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.stop_after_infos.set(4);
+    w.stop_on_hold.set(false);
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().starts_with(pulse_cutover::stop::STOPPED));
+    w.stop_after_infos.set(0);
+    w.voter_stop.set(1);
+    let (state, failed) = rollback(&cfg, &w, false).unwrap();
+    assert_eq!(state, State::Armed);
+    assert!(
+        failed[0].contains("could not be confirmed stopped"),
+        "{failed:?}"
+    );
+    assert!(!journal_has(&cfg, "rollback_done"));
+    assert!(run(&cfg, &w).unwrap_err().contains("did not finish"));
+    w.voter_stop.set(0);
+    assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
+}
+
+#[test]
+fn halt_a_crash_after_the_rollback_stopped_the_voter_replays_as_a_pending_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.stop_after_infos.set(4);
+    w.stop_on_hold.set(false);
+    let r = run(&cfg, &w);
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(r.unwrap_err().starts_with(pulse_cutover::stop::STOPPED));
+    w.stop_after_infos.set(0);
+    // The voter stops, then the agent dies before anything else is journaled.
+    w.voter_stop.set(2);
+    let crashed =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback(&cfg, &w, false)));
+    assert!(crashed.is_err(), "the agent died");
+    let (_, recovered) = Journal::open(&cfg.journal_path).unwrap();
+    assert!(recovered.rollback_pending, "the intent came first");
+    assert!(
+        recovered
+            .rollback_steps_done
+            .iter()
+            .any(|s| s == "halt_voter_stop_started"),
+        "the intent can no longer be cancelled: {:?}",
+        recovered.rollback_steps_done
+    );
+    // Never resumed as a live ceremony: `run` refuses, `rollback` finishes it.
+    let hooks = w.hooks.borrow().len();
+    assert!(run(&cfg, &w).unwrap_err().contains("did not finish"));
+    assert_eq!(w.hooks.borrow().len(), hooks, "the refused run ran nothing");
+    w.voter_stop.set(0);
+    assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
+}
+
+#[test]
+fn halt_an_abort_whose_voter_stop_fails_records_an_incomplete_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    *w.ceremony_rows.borrow_mut() = vec![json!({"h": H, "finalized": 0})];
+    w.voter_stop.set(1);
+    assert_eq!(run(&cfg, &w), Ok(State::Aborted));
+    assert!(
+        !journal_has(&cfg, "rollback_done"),
+        "not done: the voter may run"
+    );
+    let incomplete = entries(&cfg)
+        .into_iter()
+        .find(|v| !v["data"]["rollback_incomplete"].is_null())
+        .expect("rollback_incomplete");
+    assert!(incomplete["data"]["rollback_incomplete"][0]
+        .as_str()
+        .unwrap()
+        .contains("could not be confirmed stopped"));
+    // The operator's rollback stops it and completes.
+    w.voter_stop.set(0);
+    assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
+    assert!(journal_has(&cfg, "rollback_done"));
 }
