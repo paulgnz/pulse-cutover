@@ -188,6 +188,41 @@ pub fn pack_schedule_hash(version: u32, members: &[(u64, [u8; 33])]) -> [u8; 32]
     sha2::Sha256::digest(&packed).into()
 }
 
+/// The single K1 block-signing key of one schedule entry, accepting exactly the shapes Leap prints: the Leap 5
+/// `authority` variant `[0 | "block_signing_authority_v0", {"threshold": 1, "keys": [{"key", "weight": 1}]}]`, or the
+/// legacy `block_signing_key`. Any other variant tag, array shape, threshold, weight or key count is refused: the
+/// published schedule hash (and upstream's converter) cover only `block_signing_authority_v0` with one key.
+pub fn schedule_entry_key(entry: &Value, name: &str) -> Result<String, String> {
+    let Some(auth) = entry.get("authority").filter(|a| !a.is_null()) else {
+        return entry["block_signing_key"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("schedule entry {name} has no signing key"));
+    };
+    let unsupported = || {
+        format!(
+            "scheduled producer {name} is not a block_signing_authority_v0 with a single K1 key, threshold 1 and \
+             weight 1 (the published schedule hash covers only that form): {auth}"
+        )
+    };
+    let [tag, inner] = auth.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        return Err(unsupported());
+    };
+    let v0 = tag.as_u64() == Some(0) || tag.as_str() == Some("block_signing_authority_v0");
+    let keys = inner["keys"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match keys {
+        [k] if v0 && inner["threshold"].as_u64() == Some(1) && k["weight"].as_u64() == Some(1) => k
+            ["key"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(unsupported),
+        _ => Err(unsupported()),
+    }
+}
+
 /// One active schedule as the published hash covers it: its version and its producers in schedule order, each with
 /// its single K1 block-signing key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,28 +260,7 @@ impl PinnedSchedule {
             let name = p["producer_name"]
                 .as_str()
                 .ok_or("a schedule entry has no producer_name")?;
-            let key = if let Some(auth) = p.get("authority").filter(|a| !a.is_null()) {
-                let a = &auth[1];
-                let keys = a["keys"].as_array().cloned().unwrap_or_default();
-                let threshold = a["threshold"].as_u64();
-                match keys.as_slice() {
-                    [k] if threshold == Some(1) && k["weight"].as_u64() == Some(1) => k["key"]
-                        .as_str()
-                        .ok_or_else(|| format!("schedule entry {name} has no key"))?
-                        .to_string(),
-                    _ => {
-                        return Err(format!(
-                            "scheduled producer {name} is not a single K1 key with threshold 1 and weight 1 (the \
-                             published schedule hash covers only that form)"
-                        ))
-                    }
-                }
-            } else {
-                p["block_signing_key"]
-                    .as_str()
-                    .ok_or_else(|| format!("schedule entry {name} has no signing key"))?
-                    .to_string()
-            };
+            let key = schedule_entry_key(p, name)?;
             crate::upstream::name_to_u64(name)?;
             if producers.iter().any(|(n, _)| n == name) {
                 return Err(format!("the active schedule names {name} twice"));
@@ -1144,11 +1158,8 @@ pub fn roster_from_header_state(state: &Value) -> Result<Roster, String> {
         let name = p["producer_name"]
             .as_str()
             .ok_or("a schedule entry has no producer_name")?;
-        let key = p["authority"][1]["keys"][0]["key"]
-            .as_str()
-            .or_else(|| p["block_signing_key"].as_str())
-            .ok_or_else(|| format!("schedule entry {name} has no signing key"))?;
-        out.insert(name.to_string(), crate::keys::parse_public_k1(key)?);
+        let key = schedule_entry_key(p, name)?;
+        out.insert(name.to_string(), crate::keys::parse_public_k1(&key)?);
     }
     if out.is_empty() {
         return Err("the header state's active schedule is empty".into());
@@ -1576,6 +1587,35 @@ mod tests {
         assert!(schedule_pin_problem(&multi, SCHEDULE_VECTOR, None)
             .unwrap()
             .contains("single K1 key"));
+        // Only the v0 variant, in exactly its two-element shape.
+        let k = crate::keys::format_public_k1(&a);
+        for bad in [
+            json!([17, {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
+            json!(["block_signing_authority_v1", {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
+            json!([0, {"threshold": 1, "keys": [{"key": k, "weight": 1}]}, 0]),
+            json!({"threshold": 1, "keys": [{"key": k, "weight": 1}]}),
+            json!([0]),
+        ] {
+            let mut v = live.clone();
+            v["active"]["producers"][0]["authority"] = bad.clone();
+            assert!(
+                schedule_pin_problem(&v, SCHEDULE_VECTOR, None)
+                    .unwrap()
+                    .contains("block_signing_authority_v0"),
+                "{bad}"
+            );
+            assert!(
+                roster_from_header_state(&json!({"active_schedule": v["active"]})).is_err(),
+                "{bad}"
+            );
+        }
+        let mut numeric = live.clone();
+        numeric["active"]["producers"][0]["authority"][0] = json!(0);
+        assert_eq!(
+            schedule_pin_problem(&numeric, SCHEDULE_VECTOR, None),
+            None,
+            "tag 0 as a number"
+        );
     }
 
     #[test]
