@@ -186,6 +186,8 @@ pub struct Machine<'a, O: ChainOps> {
     /// The halt ceremony: this abort could not confirm the voter stopped (why); the rollback that follows is recorded as
     /// incomplete, never as done, so a later `rollback` stops it again.
     halt_voter_stop_failed: Option<String>,
+    /// The halt ceremony: the audited branch H+1..head (`halt_window_audit`; loaded from the journal when needed).
+    halt_branch: Option<serde_json::Value>,
 }
 
 /// What `pulse-cutover rollback` did. `failed` lists every step that did not succeed; the
@@ -400,16 +402,37 @@ fn quorum_poll<O: ChainOps>(
     }
 }
 
-/// The halt ceremony's emptiness audit of H+1..`through` (`halt_window_audit`): the range, the id of block P and a
-/// digest of every block id in the range, so a later read can tell whether the head or any block in it changed.
-fn halt_window_record(h: u64, through: u64, p: u64, ids: &[String]) -> serde_json::Value {
+/// The halt ceremony's emptiness audit (`halt_window_audit`): the branch H+1..`through` as one hash-linked chain of
+/// empty blocks whose top is the head (`head_id`) read before and after the walk, LIB at that time, every block id
+/// (`ids`, for H+1 upward), the id of block P and a digest of the ids. A block id commits to every block below it, so a
+/// later read whose head id is the audited one describes the same branch.
+fn halt_window_record(
+    h: u64,
+    through: u64,
+    p: u64,
+    head_id: &str,
+    lib: u64,
+    ids: &[String],
+) -> serde_json::Value {
     use sha2::Digest;
     let p_block_id = p
         .checked_sub(h + 1)
         .and_then(|i| usize::try_from(i).ok())
         .and_then(|i| ids.get(i));
-    json!({"h": h, "through": through, "p": p, "p_block_id": p_block_id,
-        "blocks": ids.len(), "ids_sha256": hex::encode(sha2::Sha256::digest(ids.join("\n").as_bytes()))})
+    json!({"h": h, "through": through, "p": p, "p_block_id": p_block_id, "head_id": head_id.to_lowercase(),
+        "lib": lib, "blocks": ids.len(), "ids": ids,
+        "ids_sha256": hex::encode(sha2::Sha256::digest(ids.join("\n").as_bytes()))})
+}
+
+/// The id an audited branch record holds for block `n` (None: outside H+1..through, or an older record without ids).
+fn branch_id_at(rec: &serde_json::Value, n: u64) -> Option<String> {
+    let h = rec["h"].as_u64()?;
+    let i = usize::try_from(n.checked_sub(h + 1)?).ok()?;
+    rec["ids"]
+        .as_array()?
+        .get(i)?
+        .as_str()
+        .map(str::to_lowercase)
 }
 
 /// The last `halt_window_audit` this journal recorded (None: none yet).
@@ -892,6 +915,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             armed_halt_unrecorded: recovered.armed_halt_unrecorded,
             adopt_halt: false,
             halt_voter_stop_failed: None,
+            halt_branch: None,
         }
     }
 
@@ -1555,6 +1579,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 }
             }
             self.check_admission_lock(at, None, true)?;
+            // Every seal-keeping tick also holds the source to the audited branch (head id, LIB): a replaced block
+            // is audited again at once, and a transaction strands (or, after chain creation, halts) with the lock held.
+            if let Some((reason, detail)) = self.halt_branch_guard(at)? {
+                self.abort(&reason, detail)?;
+                return Err(self.stranded_exit()?);
+            }
             return Ok(());
         }
         if self.cfg.ceremony.mode != Mode::Producer || self.joining || !self.ever_paused_by_us {
@@ -4523,6 +4553,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 )))
             }
         }
+        // The halt ceremony: the head id against the audited branch (a same-height replacement is not "the same").
+        if self.halt_froze() && self.pause_adopted {
+            return Ok(self
+                .halt_branch_guard("the sealed-source check")?
+                .map(|(reason, detail)| format!("{reason}: {detail}")));
+        }
         let Some(paused) = self.head_at_pause else {
             return Ok(Some(
                 "no journaled pause head (the cut was not audited by this journal)".into(),
@@ -5577,88 +5613,224 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
     }
 
-    /// The halt ceremony, SNAPSHOTTED, once the conversion is done and before VERIFIED: the upstream voter scans its
-    /// window once, from a head it read before the pause, and does not scan again after a reorg above P that keeps P's
-    /// id (docs/HALT-CEREMONY.md, known upstream defects). This agent does: it re-reads the head and every block id in
-    /// H+1..head and compares them with its journaled audit (`halt_window_audit`). If the head or any id changed (or no
-    /// audit is journaled), the range is audited again through the head it shows now and the new audit is journaled;
-    /// a transaction there aborts (strands: the freeze holds). Ok(false) after aborting.
-    fn halt_recheck_window(&mut self) -> Result<bool, String> {
-        let Some(hc) = self.cfg.halt_ceremony.clone() else {
-            return Ok(true);
-        };
-        let Some(cut) = self.cut_height else {
-            return Ok(true);
-        };
-        let p = hc.stop_height;
-        let mut audited = journaled_halt_window(&self.cfg.journal_path);
-        for _ in 0..5 {
-            let Some(info) = self.src_or_abort("get_info", |o| o.source_info())? else {
-                return Ok(false);
+    /// The halt ceremony's emptiness audit: walk ONE branch from the source's head down to the cut block. The head
+    /// (number and id) is read first; each block from the head down must carry the id the block above names as its
+    /// `previous` (the head's own id at the top), the walk ends at a block `known` already audited (the fork point) or
+    /// at H+1, whose `previous` must be the cut block's id; the head id is read again after the walk, and a head that
+    /// changed meanwhile restarts it (up to five times). Every newly walked block must be empty. Ok(Ok(record)) = the
+    /// branch, as `halt_window_record`; Ok(Err((reason, detail))) = the caller aborts (a transaction, an unreadable
+    /// block, a replaced cut block, a branch that kept changing).
+    #[allow(clippy::type_complexity)]
+    fn halt_branch_audit(
+        &mut self,
+        cut: u64,
+        cut_id: &str,
+        known: Option<&serde_json::Value>,
+    ) -> Result<Result<serde_json::Value, (String, serde_json::Value)>, String> {
+        let p = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .map(|hc| hc.stop_height)
+            .unwrap_or(0);
+        let cut_id = cut_id.to_lowercase();
+        let mut last = json!(null);
+        for attempt in 0..5 {
+            let before = match self.ops.source_info() {
+                Ok(i) => i,
+                Err(e) => {
+                    return Ok(Err((
+                        "burn-off audit could not read the source head".into(),
+                        json!({"cut_height": cut, "error": e}),
+                    )))
+                }
             };
-            let through = info.head_block_num.max(
-                audited
-                    .as_ref()
-                    .and_then(|a| a["through"].as_u64())
-                    .unwrap_or(0),
-            );
-            let mut ids = Vec::new();
-            for n in (cut + 1)..=through {
-                match self.ops.source_block_id(n) {
-                    Ok((id, _)) => ids.push(id.to_lowercase()),
-                    Err(e) => {
-                        self.abort(
-                            "halt ceremony: a post-cut block could not be re-read before VERIFIED",
-                            json!({"block": n, "cut_height": cut, "error": e}),
-                        )?;
-                        return Ok(false);
+            let head = before.head_block_num;
+            if head <= cut {
+                return Ok(Err((
+                    "burn-off audit: the source head is not past the cut".into(),
+                    json!({"cut_height": cut, "head": head}),
+                )));
+            }
+            let mut expect = before.head_block_id.to_lowercase();
+            let mut fresh: Vec<(u64, String, u64)> = vec![]; // (height, id, transactions), from the head down
+            let mut fork = None; // the height the walk joined known blocks (cut = the cut block)
+            let mut broken = None;
+            let mut n = head;
+            while n > cut {
+                if let Some(k) = known.and_then(|k| branch_id_at(k, n)) {
+                    if k == expect {
+                        fork = Some(n);
+                        break;
                     }
                 }
-            }
-            let now = halt_window_record(cut, through, p, &ids);
-            let same = audited.as_ref().is_some_and(|a| {
-                a["through"] == now["through"] && a["ids_sha256"] == now["ids_sha256"]
-            });
-            if same {
-                return Ok(true);
-            }
-            self.journal.evidence(
-                self.state,
-                json!({"halt_window_changed": {"audited": audited, "now": now,
-                    "note": "the head or a block id in H+1..head changed since the emptiness audit: auditing again"}}),
-            )?;
-            let mut nonempty = vec![];
-            for n in (cut + 1)..=through {
-                match self.ops.source_block_tx_count(n) {
-                    Ok(0) => {}
-                    Ok(count) => nonempty.push(json!({"block": n, "transactions": count})),
+                let b = match self.ops.source_block(n, None) {
+                    Ok(b) => b,
                     Err(e) => {
-                        self.abort(
-                            "burn-off audit could not read a post-cut block",
+                        return Ok(Err((
+                            "burn-off audit could not read a post-cut block".into(),
                             json!({"block": n, "cut_height": cut, "error": e}),
-                        )?;
-                        return Ok(false);
+                        )))
                     }
+                };
+                let id = b["id"].as_str().unwrap_or_default().to_lowercase();
+                if id != expect || crate::halt::block_num_of_id(&id) != Some(n) {
+                    broken = Some(json!({"block": n, "expected": expect, "read": id}));
+                    break;
+                }
+                let txs = b["transactions"]
+                    .as_array()
+                    .map(|t| t.len() as u64)
+                    .unwrap_or(0);
+                let txs = if txs == 0 && !crate::halt::block_is_empty(&b) {
+                    1
+                } else {
+                    txs
+                };
+                fresh.push((n, id, txs));
+                expect = b["previous"].as_str().unwrap_or_default().to_lowercase();
+                n -= 1;
+            }
+            if broken.is_none() && fork.is_none() {
+                if expect == cut_id {
+                    fork = Some(cut);
+                } else {
+                    broken = Some(
+                        json!({"block": cut, "expected_cut_block": cut_id, "linked_to": expect}),
+                    );
                 }
             }
+            let after = self.ops.source_info().ok();
+            let steady = after
+                .as_ref()
+                .is_some_and(|a| a.head_block_id.eq_ignore_ascii_case(&before.head_block_id));
+            if !steady || broken.is_some() {
+                last = json!({"attempt": attempt + 1, "head_before": before.head_block_id,
+                    "head_after": after.map(|a| a.head_block_id), "broken": broken});
+                if steady {
+                    // A stable head whose branch does not descend from the cut block: not a race.
+                    return Ok(Err((
+                        "halt ceremony: the source's branch does not descend from this ceremony's cut block".into(),
+                        last,
+                    )));
+                }
+                continue;
+            }
+            let nonempty: Vec<serde_json::Value> = fresh
+                .iter()
+                .rev()
+                .filter(|(_, _, t)| *t > 0)
+                .map(|(n, id, t)| json!({"block": n, "id": id, "transactions": t}))
+                .collect();
             if !nonempty.is_empty() {
-                self.abort(
-                    "transactions landed after the cut and would be missing from the migrated state",
-                    json!({"cut_height": cut, "blocks": nonempty, "audited_through": through,
-                        "found_by": "the halt ceremony's re-audit before VERIFIED (the head or a block id in \
-                                     H+1..head changed after the first audit)"}),
-                )?;
-                return Ok(false);
+                return Ok(Err((
+                    "transactions landed after the cut and would be missing from the migrated state".into(),
+                    json!({"cut_height": cut, "blocks": nonempty, "audited_through": head,
+                        "burnoff_transactions": fresh.iter().map(|(_, _, t)| t).sum::<u64>(),
+                        "head_id": before.head_block_id,
+                        "found_by": if known.is_some() {
+                            "the halt ceremony's re-audit (the head id changed after the audit)"
+                        } else {
+                            "the halt ceremony's emptiness audit"
+                        }}),
+                )));
             }
-            self.journal
-                .evidence(self.state, json!({"halt_window_audit": now.clone()}))?;
-            audited = Some(now);
+            let fork = fork.unwrap_or(cut);
+            let mut ids: Vec<String> = (cut + 1..=fork)
+                .map(|m| known.and_then(|k| branch_id_at(k, m)).unwrap_or_default())
+                .collect();
+            ids.extend(fresh.into_iter().rev().map(|(_, id, _)| id));
+            return Ok(Ok(halt_window_record(
+                cut,
+                head,
+                p,
+                &before.head_block_id,
+                before.last_irreversible_block_num,
+                &ids,
+            )));
         }
-        self.abort(
-            "halt ceremony: the blocks after the cut kept changing while they were audited",
-            json!({"cut_height": cut, "audited": audited}),
+        Ok(Err((
+            "halt ceremony: the blocks after the cut kept changing while they were audited".into(),
+            json!({"cut_height": cut, "last": last}),
+        )))
+    }
+
+    /// The halt ceremony, after the emptiness audit, at every later guard (before VERIFIED, chain creation, the manifest
+    /// step and ignition, and on every seal-keeping wait tick): the source's head id must be the audited branch's head
+    /// id and LIB must not have gone back. A block id commits to its whole branch, so an equal head id is the same
+    /// branch; any difference re-audits from the fork point (`halt_branch_audit` with the known branch), journals
+    /// `halt_window_changed` and the new `halt_window_audit`, and refuses when a transaction landed or block P was
+    /// replaced (the capture and the confirmations bind P's audited id). Ok(Some((reason, detail))) = the caller aborts.
+    #[allow(clippy::type_complexity)]
+    fn halt_branch_guard(
+        &mut self,
+        at: &str,
+    ) -> Result<Option<(String, serde_json::Value)>, String> {
+        if self.cfg.halt_ceremony.is_none() || !self.halt_froze() || !self.pause_adopted {
+            return Ok(None);
+        }
+        let (Some(cut), Some(cut_id)) = (self.cut_height, self.cut_block_id.clone()) else {
+            return Ok(None); // not audited yet (before SNAPSHOTTED)
+        };
+        let known = match self
+            .halt_branch
+            .clone()
+            .or_else(|| journaled_halt_window(&self.cfg.journal_path))
+        {
+            Some(k) => k,
+            None => {
+                return Ok(Some((
+                    "halt ceremony: no audited branch is journaled for this cut".into(),
+                    json!({"at": at}),
+                )))
+            }
+        };
+        let info = match self.ops.source_info() {
+            Ok(i) => i,
+            Err(e) => {
+                return Ok(Some((
+                    format!("halt ceremony: cannot read the source head to compare it with the audited branch ({e})"),
+                    json!({"at": at}),
+                )))
+            }
+        };
+        let same_head = known["head_id"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&info.head_block_id));
+        let lib_ok = info.last_irreversible_block_num >= known["lib"].as_u64().unwrap_or(0);
+        if same_head && lib_ok && known["ids"].is_array() {
+            self.halt_branch = Some(known);
+            return Ok(None);
+        }
+        self.journal.evidence(
+            self.state,
+            json!({"halt_window_changed": {"at": at, "audited_head": known["head_id"], "audited_through": known["through"],
+                "audited_lib": known["lib"], "head": info.head_block_num, "head_id": info.head_block_id,
+                "lib": info.last_irreversible_block_num,
+                "note": "the source's head id or LIB is not the audited branch's: auditing again from the fork point"}}),
         )?;
-        Ok(false)
+        let known_ids = known["ids"].is_array().then_some(&known);
+        let rec = match self.halt_branch_audit(cut, &cut_id, known_ids)? {
+            Ok(r) => r,
+            Err((reason, mut detail)) => {
+                detail["at"] = json!(at);
+                return Ok(Some((reason, detail)));
+            }
+        };
+        if let (Some(old), Some(new)) = (known["p_block_id"].as_str(), rec["p_block_id"].as_str()) {
+            if !old.eq_ignore_ascii_case(new) {
+                return Ok(Some((
+                    "halt ceremony: block P was replaced after the emptiness audit (the capture and the confirmations \
+                     bind its audited id)"
+                        .into(),
+                    json!({"at": at, "audited_p_block_id": old, "now": new}),
+                )));
+            }
+        }
+        self.journal
+            .evidence(self.state, json!({"halt_window_audit": rec.clone()}))?;
+        self.halt_branch = Some(rec);
+        Ok(None)
     }
 
     /// The halt ceremony's schedule pin against this node's live schedule (`get_producer_schedule`, read up to three
@@ -5679,6 +5851,17 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             }
         }
         Some(format!("{last} (unknown is never yes)"))
+    }
+
+    /// `halt_branch_guard` at a decision point: Ok(false) after aborting (a strand before chain creation, a halt after).
+    fn halt_branch_ok(&mut self, at: &str) -> Result<bool, String> {
+        match self.halt_branch_guard(at)? {
+            None => Ok(true),
+            Some((reason, detail)) => {
+                self.abort(&reason, detail)?;
+                Ok(false)
+            }
+        }
     }
 
     /// The halt ceremony, FROZEN, after the H snapshot landed. This agent never pauses the producer here: the producer's
@@ -5936,35 +6119,36 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // empty. Fail closed: a transaction here would be accepted on the
         // source chain and missing from the migrated state, and a block we
         // cannot read is not evidence that it was empty.
-        // The halt ceremony: the head is read again HERE, after the voter's pause was confirmed and the head stayed
-        // still, and the audit covers through that head (a block that arrived after the last pause read is covered).
-        // The ids of H+1..head are kept (journaled as `halt_window_audit`) and compared again before VERIFIED.
+        // The halt ceremony: the audit is a walk of ONE branch, read only after the voter's pause was confirmed and the
+        // head stayed still: from the head (its id read before and after the walk) down through `previous` links to the
+        // cut block, every block empty (`halt_branch_audit`). A block that arrived after the last pause read is covered,
+        // and every later guard compares the head id with this branch (`halt_branch_guard`).
         let halt_on = self.cfg.halt_ceremony.is_some();
-        let audit_through = if halt_on {
-            match self.src_or_abort("get_info", |o| o.source_info())? {
-                Some(i) => i.head_block_num.max(at_pause.head_block_num),
-                None => return Ok(()), // aborted inside
-            }
-        } else {
-            at_pause.head_block_num
-        };
-        self.check_admission_lock("before the burn-off audit", Some(audit_through), true)?;
-        let mut burnoff_txs = 0u64;
-        let mut burnoff_nonempty: Vec<serde_json::Value> = Vec::new();
-        let mut window_ids: Vec<String> = Vec::new();
-        for n in (cut_height + 1)..=audit_through {
-            if halt_on {
-                match self.ops.source_block_id(n) {
-                    Ok((id, _)) => window_ids.push(id.to_lowercase()),
-                    Err(e) => {
-                        self.abort(
-                            "burn-off audit could not read a post-cut block",
-                            json!({"block": n, "cut_height": cut_height, "error": e}),
-                        )?;
-                        return Ok(());
-                    }
+        let mut audit_through = at_pause.head_block_num;
+        let mut halt_branch = None;
+        if halt_on {
+            self.check_admission_lock("before the burn-off audit", Some(audit_through), true)?;
+            match self.halt_branch_audit(cut_height, &snap.head_block_id, None)? {
+                Ok(rec) => {
+                    audit_through = rec["through"].as_u64().unwrap_or(audit_through);
+                    halt_branch = Some(rec);
+                }
+                Err((reason, detail)) => {
+                    self.abort(&reason, detail)?;
+                    return Ok(());
                 }
             }
+        } else {
+            self.check_admission_lock("before the burn-off audit", Some(audit_through), true)?;
+        }
+        let mut burnoff_txs = 0u64;
+        let mut burnoff_nonempty: Vec<serde_json::Value> = Vec::new();
+        let walk_from = if halt_on {
+            audit_through + 1
+        } else {
+            cut_height + 1
+        };
+        for n in walk_from..=audit_through {
             match self.ops.source_block_tx_count(n) {
                 Ok(0) => {}
                 Ok(count) => {
@@ -6006,12 +6190,10 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             return Ok(());
         }
 
-        if halt_on {
-            self.journal.evidence(
-                State::Frozen,
-                json!({"halt_window_audit": halt_window_record(cut_height, audit_through,
-                    self.cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height).unwrap_or(0), &window_ids)}),
-            )?;
+        if let Some(rec) = halt_branch {
+            self.journal
+                .evidence(State::Frozen, json!({"halt_window_audit": rec.clone()}))?;
+            self.halt_branch = Some(rec);
         }
         let host_path = self.cfg.map_snapshot_path(&snap.snapshot_name);
         if !host_path.exists() {
@@ -6402,9 +6584,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             )?;
             return Ok(());
         }
-        // The halt ceremony: the emptiness audit still holds now that the conversion is done (the head and every block
-        // id in H+1..head as audited), or it is re-run over what the chain shows now.
-        if !self.halt_recheck_window()? {
+        // The halt ceremony: the audited branch still holds now that the conversion is done (same head id, LIB not
+        // back), or it is audited again from the fork point.
+        if !self.halt_branch_ok("before VERIFIED")? {
             return Ok(()); // aborted inside
         }
         self.sha256 = Some(sha256.clone());
@@ -7493,9 +7675,28 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             return Ok(true);
         }
         let cut_block_id = self.cut_block_id.clone().unwrap_or_default();
+        // 0. The source is still on the audited branch (or the new one was audited from the fork point).
+        if !self.halt_branch_ok("before the manifest step")? {
+            return Ok(false);
+        }
+        let audited_p = self
+            .halt_branch
+            .as_ref()
+            .and_then(|b| b["p_block_id"].as_str().map(str::to_lowercase));
         // 1. The capture of H..P: complete, linked, H+1..P empty, H is this ceremony's cut block, and P is still the
         //    chain's block P (a capture stopped before P went irreversible may hold a block a micro-fork replaced).
         let capture = match crate::halt::check_capture(&hc.capture_dir, h, p) {
+            Ok(r)
+                if r.h_block_id.eq_ignore_ascii_case(&cut_block_id)
+                    && audited_p.as_deref() != Some(r.p_block_id.as_str()) =>
+            {
+                self.abort(
+                    "halt ceremony: the captured block P is not the block P of the audited branch (the capture, the \
+                     audit and the confirmations must describe one branch)",
+                    json!({"captured": r.p_block_id, "audited": audited_p}),
+                )?;
+                return Ok(false);
+            }
             Ok(r) if r.h_block_id.eq_ignore_ascii_case(&cut_block_id) => r,
             Ok(r) => {
                 self.abort(

@@ -148,6 +148,9 @@ struct World {
     reorg_after_audit: Cell<bool>,
     /// Blocks above this height are the fork's (0 = no fork).
     fork_above: Cell<u64>,
+    /// Once the journal contains `.0`: the blocks above `.1` are replaced by a fork of the same height (the head keeps
+    /// its height, its id changes), with a transaction in block `.2` when given.
+    reorg_at: RefCell<Option<(&'static str, u64, Option<u64>)>>,
     /// What the voter writes to its out_file once restarted with a platform id (None: its own good confirmation).
     voter_writes: RefCell<Option<Value>>,
     /// The source's get_producer_schedule answer (None: H's schedule active, nothing staged). The `Value` is set
@@ -208,6 +211,7 @@ impl World {
             block_after_adoption: Cell::new(false),
             reorg_after_audit: Cell::new(false),
             fork_above: Cell::new(0),
+            reorg_at: RefCell::new(None),
             voter_writes: RefCell::new(None),
             live_schedule: RefCell::new(None),
             schedule_change_at: Cell::new(0),
@@ -345,6 +349,17 @@ impl ChainOps for World {
             self.head.set(b);
             self.tx_at.borrow_mut().insert(b, 1);
         }
+        let due = self
+            .reorg_at
+            .borrow()
+            .filter(|(marker, _, _)| journal.contains(marker));
+        if let Some((_, above, tx)) = due {
+            *self.reorg_at.borrow_mut() = None;
+            self.fork_above.set(above);
+            if let Some(n) = tx {
+                self.tx_at.borrow_mut().insert(n, 1);
+            }
+        }
         if self.reorg_after_audit.get() && journal.contains("halt_window_audit") {
             self.reorg_after_audit.set(false);
             self.fork_above.set(P);
@@ -364,7 +379,12 @@ impl ChainOps for World {
         Ok(*self.tx_at.borrow().get(&block_num).unwrap_or(&0))
     }
     fn source_block(&self, block_num: u64, _rpc: Option<&str>) -> Result<Value, String> {
-        Ok(fixture_block(block_num))
+        // The cut block is a real packable block (the boot manifest anchor); every other block is the linked chain the
+        // header capture sees.
+        if block_num == H {
+            return Ok(fixture_block(block_num));
+        }
+        halt::PairSource::block(self, block_num)
     }
     fn source_producer(&self, producer: &str) -> Result<Option<Value>, String> {
         Ok((producer == "bp1").then(|| {
@@ -2297,7 +2317,7 @@ fn halt_a_reorg_above_p_that_keeps_p_is_audited_again_before_verified() {
     assert!(st["data"]["detail"]["found_by"]
         .as_str()
         .unwrap()
-        .contains("re-audit before VERIFIED"));
+        .contains("re-audit"));
     assert_eq!(st["data"]["detail"]["blocks"][0]["block"], json!(P + 1));
     assert!(entries(&cfg)
         .iter()
@@ -2615,4 +2635,88 @@ fn halt_capture_polls_on_its_own_interval_well_under_a_block() {
         let e = Config::load(&p).unwrap_err();
         assert!(e.contains("capture_poll_ms"), "{bad}: {e}");
     }
+}
+
+fn reorg_world(dir: &Path, reorg: (&'static str, u64, Option<u64>)) -> (Config, World) {
+    stage_tools(dir);
+    let cfg = config(dir, "");
+    let w = World::new(dir);
+    // The network stops 3 blocks after P: head P+3, LIB P+1 (LIB trails the head by 2).
+    w.overshoot.set(3);
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    *w.reorg_at.borrow_mut() = Some(reorg);
+    (cfg, w)
+}
+
+#[test]
+fn halt_a_same_height_reorg_above_lib_after_the_audit_never_goes_live() {
+    // The reviewer's case: right after the audit, the reversible blocks above P+1 (LIB) are replaced by a branch of the
+    // same height that carries a transaction at P+2; P keeps its id.
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("halt_window_audit", P + 1, Some(P + 2)));
+    let p_id = w.block_id(P);
+    run_to_stop(&cfg, &w);
+    assert_eq!(w.block_id(P), p_id);
+    assert!(transition(&cfg, "LIVE").is_none() && transition(&cfg, "VERIFIED").is_none());
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert_eq!(
+        st["data"]["detail"]["blocks"][0]["block"],
+        json!(P + 2),
+        "{st}"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel(), "the lock is held");
+    assert!(!dir.path().join("create-chain.calls").exists());
+}
+
+#[test]
+fn halt_a_reorg_after_verified_is_caught_before_chain_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("halt_voter_fed", P + 1, Some(P + 2)));
+    run_to_stop(&cfg, &w);
+    assert!(transition(&cfg, "VERIFIED").is_some());
+    let st = transition(&cfg, "STRANDED").unwrap();
+    let reason = st["data"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("transactions landed after the cut")
+            && reason.contains(&format!("\"block\":{}", P + 2)),
+        "{reason}"
+    );
+    assert!(
+        !dir.path().join("create-chain.calls").exists(),
+        "never created"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+}
+
+#[test]
+fn halt_a_reorg_after_chain_creation_halts_before_ignition() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("halt_voter_platform_fed", P + 1, Some(P + 2)));
+    run_to_halt(&cfg, &w);
+    let (reason, detail) = halt_reason(&cfg);
+    assert!(
+        reason.starts_with("transactions landed after the cut"),
+        "{reason}"
+    );
+    assert_eq!(detail["blocks"][0]["block"], json!(P + 2), "{detail}");
+    assert!(
+        !w.hooks.borrow().contains(&"IGNITE".to_string()),
+        "never ignited"
+    );
+    assert_eq!(*w.whitelist.borrow(), sentinel());
+}
+
+#[test]
+fn halt_an_empty_same_height_reorg_above_p_is_audited_again_and_goes_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, w) = reorg_world(dir.path(), ("halt_window_audit", P + 1, None));
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let audits: Vec<Value> = entries(&cfg)
+        .into_iter()
+        .filter_map(|v| v["data"].get("halt_window_audit").cloned())
+        .collect();
+    assert!(audits.len() >= 2, "audited again");
+    let last = audits.last().unwrap();
+    assert_eq!(last["head_id"], json!(w.block_id(P + 3)), "the new branch");
+    assert_eq!(last["p_block_id"], json!(w.block_id(P)), "P kept");
 }
