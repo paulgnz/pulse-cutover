@@ -88,6 +88,21 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   `--print-digest` after finalization, the recovery when the schedule changes after publication, and the known upstream
   defects (the voter's paused check on Leap 5.0.3 at three sites; its window scan's head read and missing rescan after a
   reorg above P). A journal armed by an earlier build of this mode has another halt binding and is refused.
+- From a fifth review: the emptiness audit is a walk of one hash-linked branch from a head whose id is read before
+  and after the walk (`halt_window_audit` now holds every id, the head id and LIB), and every later guard (before
+  VERIFIED, chain creation, the manifest step and ignition, and every seal-keeping wait tick) compares the head ID and
+  LIB instead of the height: a same-height replacement above LIB is audited again from the fork point, a transaction
+  there strands (halts after chain creation) with the lock held, a replaced block P is refused, and the manifest step
+  requires the captured P to be the audited one; every voter stop (operator rollback, automatic abort, strand) goes
+  through one function that journals the rollback or strand decision first; a `run` on a journal with a pending
+  rollback past the freeze re-asserts and holds the lock instead of returning; `await` re-checks an accepted event's
+  schedule pin on every poll and withdraws the acceptance when it no longer holds; schedule entries must be exactly
+  the `block_signing_authority_v0` shape (other tags or shapes are refused, not hashed as v0); ARM and the step right
+  before the freeze refuse when P − H does not cover twice the live finality lag plus 12 (the upstream voter's rule);
+  `halt-capture` has its own `capture_poll_ms` (default 100, at most 400) and an immediate catch-up pass, so a
+  single-producer chain (LIB one block behind) is captured. Docs: the producer-key check's `eosio/producers`
+  prerequisite, the scan tool's Host header, `confirmations_dir` on a single host, the voter's `refusing: ceremony
+  already finalized` at committee size 1, and an untested single-host dry-run table.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 

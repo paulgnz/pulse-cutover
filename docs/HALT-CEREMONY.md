@@ -34,11 +34,17 @@ Leap 5.0.3 can sign, and no halt ceremony can complete.
 it logs `H+1..<head> (P=<P>) verified empty on the local node`). The head it uses was read at the top of that poll,
 before the pause the same poll may make, so a block that lands between that read and the pause is not covered by that
 scan; and the scan is keyed to P's settled id, so a reorg above P that keeps P's id is not scanned again. What this
-agent does instead, for its own audit (which the upstream voter does not replace): it reads the head only after the
-voter's pause is confirmed and the head has been still for one schedule round, audits H+1 through that head, journals
-every block id it audited (`halt_window_audit`), and after the conversion, before VERIFIED, re-reads the head and every
-id in H+1..head: if anything changed it audits the range again (`halt_window_changed`), and a transaction there strands
-the ceremony with the lock held.
+agent does instead, for its own audit (which the upstream voter does not replace): only after the voter's pause is
+confirmed and the head has been still for one schedule round, it reads the head (number and id) and walks ONE branch
+from it down to the cut block, each block's id being the `previous` of the block above (the head's own id at the top,
+the cut block's id below H+1), every block empty; the head id is read again after the walk and a changed head
+restarts it. The branch is journaled (`halt_window_audit`: every id, P's id, the head id, LIB). A block id commits to
+every block below it, so from then on every guard compares the head ID and LIB, not the height: before VERIFIED,
+before chain creation, before the manifest step, before ignition, and on every seal-keeping wait tick. Any difference
+(a block that arrived late, a same-height replacement above LIB) re-walks from the head down to the fork point
+(`halt_window_changed`, then a new `halt_window_audit`); a transaction there, or a replaced block P, strands the
+ceremony (HALTS after chain creation) with the lock held. The manifest step also requires the captured block P to be
+the audited branch's, so the capture, the confirmations and the audit describe one branch.
 
 ## The mode
 
@@ -182,11 +188,12 @@ rehearsal where one host runs `create_chain_cmd`, the others' `create_chain_cmd`
 | `declaration_digest` | unset | from the signed event; `run` refuses none |
 | `schedule_version` | unset | from the signed event; `run` refuses none when `ceremony_contract` is set |
 | `schedule_sha256` | unset | the published schedule hash, from the signed event; `run` refuses none; checked against the live schedule at `await`, ARM and right before the freeze; passed to the converter and written into the genesis |
-| `min_stop_window_blocks` | 12 | P − H must be at least this (and at most 4,096); set it to 2 × measured (head − LIB) + 12 |
+| `min_stop_window_blocks` | 12 | P − H must be at least this (and at most 4,096); set it to 2 × measured (head − LIB) + 12 (14 for a single producer, whose LIB trails the head by about one block). Independently of it, ARM and the step right before the freeze read the source's head − LIB and refuse when P − H < 2 × lag + 12, the upstream voter's own rule (`stop_window_covers_finality`; a voter that sees a shorter window before H exits) |
 | `pause_timeout_secs` | 1800 | after the H snapshot lands: how long to wait for head ≥ P with the producer paused and the head still; then STRANDED (lock held) |
 | `quiescence_min_ms` | `committee_size` × 6000 | the paused head must stay still this long as well as `quiescence_polls` polls (the poll count is raised to cover it). One full schedule round (12 blocks × 500 ms per producer, 126 s for 21): only then has every scheduled producer had its slot and shown it stopped; one producer turn would only show the next producer stopped. Below a round is a production-profile problem |
 | `ceremony_contract` | unset | the ceremony contract account; enables the declaration check before the lock (unset: a production-profile problem) |
 | `capture_dir` | required | where `halt-capture` writes `block-<n>.json` and `block-<n>.state.json` for H..P |
+| `capture_poll_ms` | 100 | `halt-capture` sleeps this long between passes that fetched nothing; a pass that fetched pairs is followed at once by another (catch-up). 1..=400: with a single producer each header state is served for only about one block interval (500 ms) |
 | `capture_stable_polls` | 10 | `halt-capture` is complete once every pair is captured and reconciled, the producer reports paused and block P's id stayed the same this many polls |
 | `voter_config` | unset | the voter's JSON config; the agent writes `confirmation.checkpoint_sha256`, `confirmation.migration_genesis` and `confirmation.platform_chain_id`, keeping the file's owner, group and mode (unset: by hand; a production-profile problem) |
 | `voter_restart_cmd` | unset | restarts the voter after each write (needs `voter_config`; required by the production profile) |
@@ -248,8 +255,10 @@ you may add `--declaration-inclusion <that block>` (computed from the fragment's
 
 ### What the manifest step checks
 
-1. The capture of H..P is complete (every pair, each header state for its block, H+1..P linked and empty), its block
-   H is this ceremony's cut block, and its block P is still the chain's block P (re-read; an unreadable source halts).
+1. The source is still on the audited branch (head id and LIB; a difference is audited again from the fork point).
+   The capture of H..P is complete (every pair, each header state for its block, H+1..P linked and empty), its block
+   H is this ceremony's cut block, its block P is the audited branch's block P, and it is still the chain's block P
+   (re-read; an unreadable source halts).
 2. The frozen schedule from H's captured header state has exactly `committee_size` members.
 3. Confirmations, collected tolerantly from `confirmations_dir` and polled until `confirmations_timeout_secs`, while
    the lock is re-asserted every poll (a producer found unpaused is re-locked and left to its voter). Every
@@ -297,6 +306,11 @@ run time; it is checked against an independently computed vector in the tests on
 - Every producer's agent runs its own manifest step, so every producer host needs the whole set in its own
   `confirmations_dir`: the collector redistributes the files the same way (temporary name, then rename).
 - A file written in place anyway is read as "not readable yet" while incomplete and retried.
+- Single host: `confirmations_dir` may point straight at the voter's own state directory (`/var/lib/xpr-cutover-voter`)
+  when the agent's user can read it and nothing else there ends in `.json`: the voter writes `out_file` through a
+  temporary `<out_file>.tmp-<pid>` and a rename, and that temporary name is never read.
+- At committee size 1 the voter's own vote finalizes the declaration, and from then on it logs `refusing: ceremony
+  already finalized` on every poll (`decide`, ~452 and ~2210): that is expected, not a failure.
 
 ### The header capture
 
@@ -306,7 +320,10 @@ run time; it is checked against an independently computed vector in the tests on
 already irreversible loses the capture (exit 1, the round cannot boot). It ends (exit 0) when every pair is captured
 and reconciled, the local producer reports paused (`source.producer_api_url`), and block P's id has stayed the same for
 `capture_stable_polls` polls. It does not wait for P to become irreversible: once every producer pauses at P, LIB
-stops short of P. Given the base config (no H yet, as `await` uses it) it reads the config `await` derived for the
+stops short of P. With a single producer LIB trails the head by about one block, so each block's header state can be
+fetched for about one block interval only: run the capture on the producer host itself (a local API), start it before
+H (the `on_freeze` hook below does), and keep `capture_poll_ms` well under 500 ms (default 100). A capture that falls
+behind there exits `capture lost to finality` and the round cannot boot. Given the base config (no H yet, as `await` uses it) it reads the config `await` derived for the
 ceremony in progress, `<journal dir>/ceremony-<event id>.toml`, written when the ARM arrives; so the `on_freeze` hook
 (which runs after ARM) can name the base config: `setsid pulse-cutover halt-capture --config
 /etc/pulse-cutover/ceremony.toml >/var/log/halt-capture.log 2>&1 &`.
@@ -336,6 +353,16 @@ ceremony in progress, `<journal dir>/ceremony-<event id>.toml`, written when the
   xpr_cutover_voter --example xpr_scan_contract_votes --example xpr_attach_source_block --example xpr_halt_ceremony
   --example make_probe_tx` and `cargo build --locked --release -p pulsevm_database --example xpr_import_check --example
   xpr_verify_manifest`, plus the plugin and node as upstream's README says.
+- **The producer's own registration.** The agent's producer-key check (at ARM and again before ignition) reads
+  `eosio/producers` on the source: the chain config base's `producer_name` must have an ACTIVE row whose key is the
+  key the target signs with (the chain config base's `producer_key`, or the genesis `initial_key` without one). A
+  rehearsal chain therefore needs the system contract's producers table: deploy the system contract and `regproducer`
+  each producer with its block-signing key (a bios-only chain has no `eosio/producers` and fails the check).
+- **The scan tool and the Host header.** `xpr_scan_contract_votes` takes `--host-header VALUE`, but the example
+  `manifest_cmds` template passes none, so the request carries the Host of `source.rpc_url` as written. nodeos must
+  accept it: with Leap's default `http-validate-host = true` the URL's host and port must be one nodeos listens on or
+  an `http-alias` (for a port-mapped container add `http-alias = <host:port as used>`, or add `--host-header` to the
+  template), or set `http-validate-host = false` on a node that is not exposed.
 - **Ceremony contract.** Create a fresh account and deploy upstream `contracts/cutover` (`cutover.wasm`,
   `cutover.abi`), with RAM on that account for the singleton and one row per member. Since `b0663ba` `init` requires
   the contract account's own authority (`require_auth(get_self())`): push it signed by `<contract>@active`. While no
@@ -403,6 +430,28 @@ A starting point, each value within `src/config.rs` validation and the voter's o
 | `pause_timeout_secs` | 1800 | |
 | `confirmations_timeout_secs` | 3600 | collection is by hand |
 | `committee_size` | 4 | quorum 3 |
+
+## Single-host, one-producer dry run — UNTESTED starting values
+
+The first run to do, on one host with one producer (`committee_size = 1`, quorum 1). These values were suggested by a
+review as a starting point; none has been run.
+
+| Setting | Value | Why |
+|---|---|---|
+| P − H | 20 | ≥ 2 × lag + 12 = 14 for LIB one block behind the head; a margin over it |
+| `min_stop_window_blocks` | 14 | the bound for a lag of 1 |
+| `capture_poll_ms` | 100 | each header state lives about one block interval (see the header capture) |
+| `declaration_window_blocks` (K) | 2400 | ≥ H minus the block of `init`; needs H > K (the config refuses K ≥ H) |
+| `confirmation_lag_blocks` (J) | 120 | ≥ P − H |
+| `pause_timeout_secs` | 300 | |
+| `confirmations_timeout_secs` | 600 | the single confirmation is local |
+| schedule version | 0 on a fresh chain | the chain's genesis schedule |
+| `ceremony.rehearsal_allow_chain_id_change` | true | REHEARSAL ONLY: with the upstream backend the target reports metalgo's blockchain id, not the source chain id; this accepts a different target chain id after ignition (journaled) instead of halting, and is refused for XPR mainnet |
+
+Version 0: the schedule pin is enforced at every version (converter, genesis, voters, this agent), but upstream's
+consistency check of the snapshot's active schedule against the pending-schedule hash in H's signed digest applies
+only above version 0. A fresh chain never changed its schedule, so to exercise that check do a second run after a
+schedule change (version ≥ 1), with a new published hash.
 
 ## Safe stop and the seal
 
@@ -494,7 +543,9 @@ behind it.
 | after chain creation (capture incomplete or stale, voter check or no signature, no confirmation quorum, a manifest command fails) | HALTED, lock held and re-asserted until the agent is stopped; ignition never started; the voter is not stopped (an `unhalt` may continue the round) | to continue: stop the lock-holding agent (SIGTERM, or `cutover.sh abort`, whose rollback then refuses), fix the cause, `pulse-cutover unhalt --config … --i-understand`, `run` again (the voter feeds and chain creation are not repeated). To abandon, after a fleet-wide decision: stop the voter, then `./cutover.sh abort --force-after-ignite --force-stranded --i-understand` (both flags: chain creation counts as "ignition may have started"; it fences this box's target first) |
 
 Once the agent has exited (a signal, `cutover.sh abort`), **nothing re-asserts the lock**: a nodeos restart then
-drops it. The exit message and `cutover.sh abort` say so. A plain `pulse-cutover rollback` of a halt ceremony past its
+drops it. A `run` on such a journal re-asserts it first; on a journal with a rollback still pending (for example a
+voter stop that failed) `run` refuses to continue the ceremony but re-asserts the lock and holds it, as STRANDED does,
+until it is stopped. `unhalt` only edits the journal and holds nothing: start `run` right after it. The exit message and `cutover.sh abort` say so. A plain `pulse-cutover rollback` of a halt ceremony past its
 freeze refuses and changes nothing; this guard stands in for the coordinated resume guard (no `[coordination]` is
 required by this mode). A dead round is never retried with the same H (upstream `docs/xpr-cutover-operations.md`,
 "Abort and resume").
@@ -548,7 +599,9 @@ Verified only by unit and integration tests with mock nodes and shell fakes (`sr
 - the recommended starting values;
 - the schedule hash against `xpr_snapshot_schedule` output from a real snapshot (only against an independently
   computed vector), and `get_producer_schedule`'s shape on a real Leap 5.0.3 node;
-- the agent's re-audit before VERIFIED against a real reorg above P;
+- the branch audit and its guards against a real reorg above P, and against real `get_block` `previous` links;
+- `halt-capture` with `capture_poll_ms = 100` on a real one-producer chain;
+- the finality-lag stop-window check against a real chain's head − LIB;
 - the real upstream tools: `xpr_import_check --leap-snapshot --schedule-sha256`, `xpr_halt_ceremony chain-id` on a
   genesis with the schedule pin, the attach tool's input
   manifest and output shape with the lags, `xpr_verify_manifest` on a real bundle;
