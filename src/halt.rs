@@ -204,16 +204,19 @@ pub fn pack_schedule_hash(version: u32, members: &[(u64, [u8; 33])]) -> [u8; 32]
     sha2::Sha256::digest(&packed).into()
 }
 
-/// The single K1 block-signing key of one schedule entry, accepting exactly the shapes Leap prints: the Leap 5
-/// `authority` variant `[0 | "block_signing_authority_v0", {"threshold": 1, "keys": [{"key", "weight": 1}]}]`, or the
-/// legacy `block_signing_key`. Any other variant tag, array shape, threshold, weight or key count is refused: the
-/// published schedule hash (and upstream's converter) cover only `block_signing_authority_v0` with one key.
+/// The single K1 block-signing key of one schedule entry, accepting exactly the shape Leap 5.0.3 prints in
+/// `get_producer_schedule` and `get_block_header_state`: `"authority": [0 | "block_signing_authority_v0", {"threshold":
+/// 1, "keys": [{"key": .., "weight": 1}]}]`. Refused: the pre-2.0 `block_signing_key` form (an entry without
+/// `authority`: no Leap 5 node prints it, and accepting it would let a schedule the published hash was never computed
+/// over pass as one), any other variant tag or array shape, a threshold, weight or key count other than one, and any
+/// field the authority object or a key entry does not have in that form. Upstream's converter and the published
+/// schedule hash cover only that form.
 pub fn schedule_entry_key(entry: &Value, name: &str) -> Result<String, String> {
     let Some(auth) = entry.get("authority").filter(|a| !a.is_null()) else {
-        return entry["block_signing_key"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| format!("schedule entry {name} has no signing key"));
+        return Err(format!(
+            "schedule entry {name} has no `authority` (block_signing_authority_v0): the legacy block_signing_key form \
+             is not accepted"
+        ));
     };
     let unsupported = || {
         format!(
@@ -225,16 +228,26 @@ pub fn schedule_entry_key(entry: &Value, name: &str) -> Result<String, String> {
         return Err(unsupported());
     };
     let v0 = tag.as_u64() == Some(0) || tag.as_str() == Some("block_signing_authority_v0");
+    let only = |v: &Value, fields: &[&str]| {
+        v.as_object()
+            .is_some_and(|o| o.keys().all(|k| fields.contains(&k.as_str())))
+    };
     let keys = inner["keys"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     match keys {
-        [k] if v0 && inner["threshold"].as_u64() == Some(1) && k["weight"].as_u64() == Some(1) => k
-            ["key"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(unsupported),
+        [k] if v0
+            && only(inner, &["threshold", "keys"])
+            && only(k, &["key", "weight"])
+            && inner["threshold"].as_u64() == Some(1)
+            && k["weight"].as_u64() == Some(1) =>
+        {
+            k["key"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(unsupported)
+        }
         _ => Err(unsupported()),
     }
 }
@@ -249,7 +262,7 @@ pub struct PinnedSchedule {
 
 impl PinnedSchedule {
     /// The schedule from a `get_producer_schedule` answer's `active` (or a header state's `active_schedule`): the
-    /// Leap 5 shape (`authority = [<tag>, {threshold, keys: [{key, weight}]}]`) or the legacy `block_signing_key`.
+    /// Leap 5 shape only (`authority = [<tag>, {threshold, keys: [{key, weight}]}]`; see [`schedule_entry_key`]).
     /// Refused, as upstream's converter refuses them: anything but exactly one K1 key of weight 1 with threshold 1, a
     /// version that is not a u32, a duplicate producer, an empty or oversized schedule.
     pub fn from_active(active: &Value) -> Result<Self, String> {
@@ -1205,8 +1218,8 @@ pub fn confirmation_digest(body: &Value) -> Result<[u8; 32], String> {
 pub type Roster = std::collections::BTreeMap<String, [u8; 33]>;
 
 /// The active schedule from H's header state (`get_block_header_state` as `halt-capture` stores it): every producer
-/// with its single K1 key. Accepts the Leap 5 shape (`active_schedule.producers[].authority = [0, {keys: [{key}]}]`)
-/// and the legacy one (`block_signing_key`).
+/// with its single K1 key, in the Leap 5 shape only (`active_schedule.producers[].authority`; see
+/// [`schedule_entry_key`]).
 pub fn roster_from_header_state(state: &Value) -> Result<Roster, String> {
     let producers = state["active_schedule"]["producers"]
         .as_array()
@@ -2320,8 +2333,18 @@ mod tests {
         let state = json!({"active_schedule": {"version": 7, "producers": [
             {"producer_name": "bpa", "authority": [0, {"threshold": 1, "keys": [{"key": pk, "weight": 1}]}]}]}});
         assert_eq!(roster_from_header_state(&state).unwrap()["bpa"], pk_of(1));
+        // The pre-2.0 form is refused (Leap 5.0.3 prints `authority`), and so is any field the v0 form does not have.
         let legacy = json!({"active_schedule": {"producers": [{"producer_name": "bpa", "block_signing_key": pk}]}});
-        assert_eq!(roster_from_header_state(&legacy).unwrap().len(), 1);
+        assert!(roster_from_header_state(&legacy)
+            .unwrap_err()
+            .contains("legacy block_signing_key"));
+        for extra in [
+            json!([0, {"threshold": 1, "keys": [{"key": pk, "weight": 1}], "waits": []}]),
+            json!([0, {"threshold": 1, "keys": [{"key": pk, "weight": 1, "extra": 1}]}]),
+        ] {
+            let st = json!({"active_schedule": {"producers": [{"producer_name": "bpa", "authority": extra}]}});
+            assert!(roster_from_header_state(&st).is_err(), "{st}");
+        }
         assert!(roster_from_header_state(&json!({})).is_err());
     }
 
