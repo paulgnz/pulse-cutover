@@ -13,8 +13,10 @@
 # re-lock; it never appends another STRANDED record); the start limit stops that loop so on_halt is not paged forever.
 #
 # Stop: `systemctl stop` sends SIGTERM to `await` only (KillMode=mixed). `await` forwards it to the running ceremony
-# and waits; the ceremony stops at its next safe point (never inside a pause or resume episode) and exits 6. Hooks run
-# in their own process groups and are not signalled by systemd directly (control-group would SIGTERM them mid-step).
+# and waits; the ceremony stops at its next safe point (never inside a pause or resume episode) and exits 6 (an idle
+# `await` exits 6 at once). Exit 6 is the clean stop (SuccessExitStatus), so a stopped unit is `inactive`, not `failed`;
+# every other non-zero exit still counts as a failure. Hooks run in their own process groups and are not signalled by
+# systemd directly (control-group would SIGTERM them mid-step).
 # Everything left after `await` exits, and everything after TimeoutStopSec, is SIGKILLed: keep TimeoutStopSec above the
 # longest step between safe points (a hook is killed at hooks.timeout_secs, default 300 s).
 [Unit]
@@ -30,6 +32,7 @@ ExecStart=/usr/local/bin/pulse-cutover await --config /etc/pulse-cutover/ceremon
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2 3 4 5 6 7
+SuccessExitStatus=6
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=900

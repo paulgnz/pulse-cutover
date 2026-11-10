@@ -128,6 +128,20 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   bound, and the halt mode requires the admission lock; an empty block's `transaction_mroot` must be exactly 64 zeros;
   the authority tags 0, 1 and `block_signing_authority_v0` are accepted (as the upstream voter does). Docs: margin-aware
   stop-window numbers, the single-host dry-run values with two pre-run curl checks, and the 21-producer arithmetic.
+- From the first single-host, one-producer dry run (Leap 5.0.3, schedule version 0, reached LIVE): the 19-table
+  compare gate (both modes) no longer strands a source with an empty table. `xpr_19_table_compare` prints no line for a
+  table absent from both sides, so a chain with no secondary-index rows or no permission link could never reach
+  VERIFIED. A required table without a line is now accepted only when the compare printed its closing line (`…
+  comparison passed`, or `… FAILED` on the rehearsal-allowlist path) and this run's checkpoint manifest counts 0 source
+  rows for it (`import_summary`); it is journaled under `empty_on_both_sides`. A table the source has rows for, a
+  missing count or closing line, `protocol_state` and the two sidecar tables are still refused, naming the table and
+  the reason; outputs with every line are handled as before. Docs: a third known upstream defect (the halt converter's
+  `eosio/eosio/migsrcsched` rows make `contract_table` and `contract_row` mismatch on every halt checkpoint, so a
+  halt-mode run cannot pass the unmodified upstream compare; the rehearsal allowlist cannot verify that difference
+  exactly and does not offer it), what the dry run observed (the paused, schedule and empty-block shapes, the
+  head-only header state and the 100 ms capture, the schedule hash and confirmation digest matching upstream's, one
+  block of overshoot audited, the forced abort after the pause) and what remains untested.
+  `examples/pulse-cutover-await.service`: `SuccessExitStatus=6`, so a stopped unit is no longer left `failed`.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 
