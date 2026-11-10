@@ -1167,6 +1167,10 @@ const GP_OMITTED_FIRST: [u8; 6] = [0, 0, 0, 0, 0, 0];
 const GP_OMITTED_SECOND: [u8; 8] = [0x58, 0x02, 0x00, 0x00, 0x80, 0x53, 0x3b, 0x00];
 /// Where the chain_id starts in the Arena row.
 const GP_ARENA_CHAIN_ID_AT: usize = 66;
+/// Upstream 23f72161 `redenominate_cpu_caps` (xpr_import.rs POINT_MAX_BLOCK_CPU_USAGE, POINT_MAX_TRANSACTION_CPU_USAGE,
+/// POINT_MIN_TRANSACTION_CPU_USAGE): Arena byte offset of each u32 (little endian) and the exact value it must carry.
+/// Offsets measured on a 23f72161 compare (max_block_cpu_usage, max_transaction_cpu_usage, min_transaction_cpu_usage).
+const GP_CPU_CAPS: [(usize, u32); 3] = [(34, 3_000_000_000), (42, 1_000_000_000), (46, 100_000)];
 
 /// rc.31 review L3: the global_property known difference, judged on the BYTES, not only the size. Only the
 /// `table global_property: first differing row` section of the output is read (never another table's lines). Both rows
@@ -1235,6 +1239,20 @@ fn global_property_known_difference(output: &str, chain_id: &str) -> Result<Stri
             "not the known difference: the printed nodeos row is too short to compare".into(),
         );
     }
+    // Upstream 23f72161 (PR #129) redenominates the three CPU caps on conversion (xpr_import.rs `redenominate_cpu_caps`:
+    // XPR microseconds -> PulseVM points), so the Arena row carries fixed point values where nodeos carries the source's
+    // microseconds. Accepted only when the Arena carries EXACTLY those pinned constants; the nodeos side is the source's.
+    let mut cpu_caps_redenominated = false;
+    if GP_CPU_CAPS
+        .iter()
+        .all(|(at, v)| ab.get(*at..*at + 4) == Some(&v.to_le_bytes()[..]))
+        && GP_CPU_CAPS.iter().all(|(at, _)| stripped.len() >= at + 4)
+    {
+        for (at, _) in GP_CPU_CAPS {
+            stripped[at..at + 4].copy_from_slice(&ab[at..at + 4]);
+        }
+        cpu_caps_redenominated = true;
+    }
     let len = stripped.len().min(ab.len());
     if len < GP_MIN_COMPARED {
         return Err(format!("not the known difference: only {len} comparable bytes printed (need {GP_MIN_COMPARED}, through the chain_id prefix)"));
@@ -1299,9 +1317,17 @@ fn global_property_known_difference(output: &str, chain_id: &str) -> Result<Stri
                     .into(),
             );
         }
-        return Ok(format!("known: global_property row {n} bytes on nodeos, {a} on Arena; whole rows equal once the 14 bytes v1.0.0 omits are removed, chain_id and digests verified"));
+        return Ok(format!("known: global_property row {n} bytes on nodeos, {a} on Arena; whole rows equal once the 14 bytes v1.0.0 omits are removed{}, chain_id and digests verified", gp_caps_note(cpu_caps_redenominated)));
     }
-    Ok(format!("known: global_property row {n} bytes on nodeos, {a} on Arena; equal over {len} printed bytes (of {a}: the tool prints 96 per row) once the 14 bytes v1.0.0 omits are removed"))
+    Ok(format!("known: global_property row {n} bytes on nodeos, {a} on Arena; equal over {len} printed bytes (of {a}: the tool prints 96 per row) once the 14 bytes v1.0.0 omits are removed{}", gp_caps_note(cpu_caps_redenominated)))
+}
+
+fn gp_caps_note(redenominated: bool) -> &'static str {
+    if redenominated {
+        " and the three CPU caps carry upstream's pinned point values (3e9/1e9/1e5)"
+    } else {
+        ""
+    }
 }
 
 /// What still stands between an upstream ignition and an XPR MAINNET cutover (docs/UPSTREAM-ASKS.md). Kept as
@@ -2294,6 +2320,35 @@ mod tests {
         let o = lines(&["permission_link"], "");
         let (ok, refused) = classify_unreported_tables(&missing(&o), &o, "passed", &summary);
         assert!(ok.is_empty() && refused[0].contains("no closing"));
+    }
+
+    #[test]
+    fn global_property_accepts_only_upstreams_pinned_cpu_point_caps() {
+        // Upstream 23f72161 writes fixed point values for the three CPU caps on the Arena side; the nodeos side keeps the
+        // source's microseconds. Built from the v1.0.0 fixture by rewriting only the Arena row's printed hex.
+        let out = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/compare-v1.0.0-408461570.log"
+        ))
+        .unwrap();
+        let chain = "71ee83bcf52142d61019d95f9cc5427ba6a0d7ff8accd9e2088ae2abeaf3d3dd";
+        let re = regex::Regex::new(r"(?m)^(\s*arena present=true bytes=\d+ hex=)([0-9a-f]+)").unwrap();
+        let hex_now = re.captures(&out).unwrap()[2].to_string();
+        let with = |caps: [u32; 3]| {
+            let mut b = hex::decode(&hex_now[..hex_now.len() - hex_now.len() % 2]).unwrap();
+            for ((at, _), v) in GP_CPU_CAPS.iter().zip(caps) {
+                b[*at..*at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            out.replacen(&hex_now, &hex::encode(b), 1)
+        };
+        let ok = known_compare_difference("global_property", &with([3_000_000_000, 1_000_000_000, 100_000]), chain)
+            .unwrap();
+        assert!(ok.contains("pinned point values"), "{ok}");
+        // Unchanged v1.0.0 rows still pass without the note.
+        assert!(!known_compare_difference("global_property", &out, chain).unwrap().contains("pinned point values"));
+        // Any other value, or only some of the three, is a real mismatch.
+        assert!(known_compare_difference("global_property", &with([3_000_000_000, 1_000_000_000, 100_001]), chain).is_err());
+        assert!(known_compare_difference("global_property", &with([2_999_999_999, 1_000_000_000, 100_000]), chain).is_err());
     }
 
     #[test]
