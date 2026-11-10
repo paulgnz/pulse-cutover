@@ -340,13 +340,15 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
                                                  # --schedule-sha256; written into the migration genesis as
                                                  # migration_schedule_sha256. `run` refuses none
 # min_stop_window_blocks = 12                    # P - H must be at least this (and at most 4096). Set it from the measured
-                                                 # finality lag: P - H >= 2 x (head - LIB) + 12 (default 12)
+                                                 # finality lag: P - H >= 2 x (largest head - LIB + lag_margin_blocks)
+                                                 # + 12, the agent's own check (default 12; 18 for one producer)
 # lag_window_ms = 126000                         # ARM and the freeze also check P - H >= 2 x (lag + margin) + 12 with
                                                  # the LARGEST head - LIB sampled on every head read from ARM to the
                                                  # freeze, over at least this window (default: one schedule round,
-                                                 # committee_size x 6000 ms); ARM must come at least this long before the
-                                                 # freeze. The upstream voter samples ONCE at its start and exits if the
-                                                 # window is too small
+                                                 # committee_size x 6000 ms); ARM must come at least freeze lead + this
+                                                 # window (in 500 ms blocks) + 2 blocks before H (`await` and ARM refuse
+                                                 # later ones). 0 is rehearsal only. The upstream voter samples ONCE at
+                                                 # its start and exits if the window is too small
 # lag_margin_blocks = 2                          # added to the largest sampled lag (default 2)
 # pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
                                                  # the head still, or the ceremony aborts (default 1800)

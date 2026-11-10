@@ -114,6 +114,20 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   schedule read and reports an unreadable schedule apart from a changed one (keeping an accepted event accepted); the
   legacy `block_signing_key` schedule form and unknown authority fields are refused; a block answer without its
   transactions list and merkle root is never counted as empty.
+- From a seventh review (liveness): after ignition a HALT names its old-chain cause (a transaction, a replaced block P,
+  an unreadable node), and `unhalt --accept-source-finding --i-understand` journals the operator's acceptance of exactly
+  that finding, after which `run` goes LIVE with the lock still held on the old chain (any other finding halts again);
+  the live gate and the sustain window leave the source side's time out of the target's clock, and each source read has
+  its own bound (after ignition at most a quarter of `live_max_gap_secs`); production past the pause is measured as
+  continuous episodes, journaled, closed once the producer is paused and the head still for a quiescence window, and
+  kept across a restart; a head below P (a resync) is waited for up to `pause_timeout_secs`, and the first audit must
+  reach P; LIB going backwards is refused; an unreadable source is waited for up to `rpc_retry_secs` before it is
+  refused, and read errors are labelled for what they were; `await`, event validation and the ARM check share one ARM
+  lead (freeze lead + lag window + 2 blocks), the freeze accepts a sampled span 2 blocks short, and the lag samples are
+  journaled so a restart keeps them; `lag_window_ms` and `lag_margin_blocks` are validated (0 is rehearsal only) and
+  bound, and the halt mode requires the admission lock; an empty block's `transaction_mroot` must be exactly 64 zeros;
+  the authority tags 0, 1 and `block_signing_authority_v0` are accepted (as the upstream voter does). Docs: margin-aware
+  stop-window numbers, the single-host dry-run values with two pre-run curl checks, and the 21-producer arithmetic.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 
