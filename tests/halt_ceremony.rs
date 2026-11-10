@@ -2478,3 +2478,39 @@ fn halt_the_drill_converts_with_the_signed_pin_or_before_the_event_the_live_sche
     assert!(from.contains("live active schedule"));
     assert!(pulse_cutover::drill::drill_schedule_pin(&hc, None).is_err());
 }
+
+#[test]
+fn halt_an_automatic_abort_journals_its_decision_before_stopping_the_voter() {
+    // Before the freeze (the declaration is not finalized): the agent dies right after the voter stopped.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    *w.ceremony_rows.borrow_mut() = vec![json!({"h": H, "finalized": 0})];
+    w.voter_stop.set(2);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cfg, &w)));
+    assert!(crashed.is_err(), "the agent died");
+    let (_, recovered) = Journal::open(&cfg.journal_path).unwrap();
+    assert!(recovered.rollback_pending, "replays as a pending rollback, not ARMED");
+    assert!(run(&cfg, &w).unwrap_err().contains("did not finish"));
+    w.voter_stop.set(0);
+    assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
+
+    // After the freeze (the voter never pauses: pause timeout): the strand decision comes first.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 5;
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    w.voter_stop.set(2);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cfg, &w)));
+    assert!(crashed.is_err(), "the agent died");
+    let (_, recovered) = Journal::open(&cfg.journal_path).unwrap();
+    assert!(recovered.strand_intent, "replays as a strand to complete");
+    w.voter_stop.set(0);
+    run_to_stop(&cfg, &w);
+    assert_eq!(*w.whitelist.borrow(), sentinel(), "the strand holds the lock");
+    assert_eq!(w.resumes.get(), 0);
+}

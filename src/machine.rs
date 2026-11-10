@@ -710,6 +710,15 @@ pub fn transient_rpc_error(e: &str) -> bool {
 /// paused (ownership of that pause is then unknown).
 const RESUME_IGNORED: &str = "the resume RPC answered ok but the producer is still paused";
 
+/// The halt ceremony: the decision a voter stop belongs to, journaled before the stop (`Machine::halt_stop_voter`).
+#[derive(Debug, Clone, Copy)]
+enum VoterStopIntent {
+    /// A rollback (operator or automatic): `rollback_requested`, then the stop.
+    Rollback { by: &'static str },
+    /// An abort past the freeze: `strand_intent`, then the stop, then the strand.
+    Strand,
+}
+
 /// The halt ceremony: why a ceremony that froze is stranded instead of rolled back, and what the operator does.
 const HALT_STRAND_WHY: &str = "the halt ceremony: once the freeze started this agent never resumes the producer and \
     never lifts the admission lock or the edge freeze on its own, because the producer's voter is still armed and pauses \
@@ -3675,9 +3684,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         )?;
         self.rollback_pending = true;
         if self.cfg.halt_ceremony.is_some() {
-            // From here on the voter may be stopped: the intent can no longer be cancelled, only finished.
-            self.mark_step("halt_voter_stop_started")?;
-            let (stopped, failure) = self.halt_stop_voter(json!({}))?;
+            let (stopped, failure) = self.halt_stop_voter(
+                VoterStopIntent::Rollback {
+                    by: "operator_rollback",
+                },
+                json!({}),
+            )?;
             if let Some(why) = failure {
                 // A required step: nothing else is done (the lock, the pause and the edge freeze stay as they are),
                 // and the rollback is not reported done.
@@ -3825,7 +3837,12 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         }
         // The halt ceremony: stop the voter first (left running it pauses the producer at P once the declaration
         // finalizes, with no ceremony behind it); past the freeze, never an automatic resume or reopen.
-        let (detail, voter_failure) = self.halt_stop_voter(detail)?;
+        let intent = if self.halt_froze() {
+            VoterStopIntent::Strand
+        } else {
+            VoterStopIntent::Rollback { by: "agent_abort" }
+        };
+        let (detail, voter_failure) = self.halt_stop_voter(intent, detail)?;
         if self.halt_froze() {
             return self.strand(reason, detail, HALT_STRAND_WHY);
         }
@@ -7116,13 +7133,41 @@ impl<'a, O: ChainOps> Machine<'a, O> {
     /// second value is why the voter is NOT known stopped (the stop command or the stopped check failed), None when it
     /// is, or when no stop command is configured (the outcome then says to stop it by hand). The caller decides: a
     /// rollback refuses to go on, an abort records its rollback as incomplete, a strand names it.
+    ///
+    /// The ONLY way the voter is stopped: the decision it belongs to is journaled first (`intent`), so an agent that dies
+    /// right after the stop replays as that decision (a pending rollback, or a strand to complete), never as a live
+    /// ceremony whose voter is already gone.
     fn halt_stop_voter(
         &mut self,
+        intent: VoterStopIntent,
         mut detail: serde_json::Value,
     ) -> Result<(serde_json::Value, Option<String>), String> {
         let Some(hc) = self.cfg.halt_ceremony.clone() else {
             return Ok((detail, None));
         };
+        match intent {
+            VoterStopIntent::Rollback { by } => {
+                if !self.rollback_pending {
+                    self.journal.evidence(
+                        self.state,
+                        json!({"rollback_requested": true, "by": by,
+                            "note": "journaled before the voter is stopped"}),
+                    )?;
+                    self.rollback_pending = true;
+                }
+                // From here on the voter may be stopped: the intent can no longer be cancelled, only finished.
+                self.mark_step("halt_voter_stop_started")?;
+            }
+            VoterStopIntent::Strand => {
+                self.journal.evidence(
+                    self.state,
+                    json!({"strand_intent": true, "by": "agent_abort",
+                        "note": "the halt ceremony past its freeze: journaled before the voter is stopped; the strand \
+                                 holds the lock"}),
+                )?;
+                self.strand_intent = true;
+            }
+        }
         let mut failure = None;
         let outcome = match hc.voter_stop_cmd.as_deref() {
             None => {
