@@ -2411,6 +2411,15 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                         .into(),
                 );
             }
+            // The upstream voter's stop-window rule against the live finality lag (it exits before H otherwise).
+            if let Some(why) = crate::halt::stop_window_finality_problem(
+                h,
+                hc.stop_height,
+                info.head_block_num,
+                info.last_irreversible_block_num,
+            ) {
+                problems.push(format!("halt_ceremony.stop_height: {why}"));
+            }
             // The published schedule pin, checked early (at ARM, long before the freeze) and again right before the
             // freeze: this node's live active schedule must still hash to it.
             match hc.schedule_sha256.as_deref() {
@@ -5498,6 +5507,23 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                        "fix": "the schedule changed after the pin was published: publish the new schedule's hash \
                                (xpr_snapshot_schedule on a current snapshot), then a new init and declaration, a new \
                                migration genesis pin and a new signed event with a new H"}),
+            )?;
+            return Ok(false);
+        }
+        // The stop window against the finality lag, again right before the freeze.
+        let window = match self.ops.source_info() {
+            Ok(i) => crate::halt::stop_window_finality_problem(
+                self.h(),
+                hc.stop_height,
+                i.head_block_num,
+                i.last_irreversible_block_num,
+            ),
+            Err(e) => Some(format!("cannot read the finality lag (get_info): {e}")),
+        };
+        if let Some(why) = window {
+            self.abort(
+                "halt ceremony: the stop window does not cover the source's finality lag; nothing was frozen",
+                json!({"problem": why, "stop_height": hc.stop_height}),
             )?;
             return Ok(false);
         }

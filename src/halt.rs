@@ -61,6 +61,22 @@ pub fn check_stop_height(h: u64, p: u64, min_window: u64) -> Result<(), String> 
     Ok(())
 }
 
+/// The upstream voter's own rule (`stop_window_covers_finality`): P − H must be at least twice the live finality lag
+/// (head − LIB) plus one producer turn (12 blocks), or H is still reversible when every producer stops at P and its
+/// snapshot never finalizes; a voter that sees a shorter window before H exits. Some(why) when it does not hold.
+pub fn stop_window_finality_problem(h: u64, p: u64, head: u64, lib: u64) -> Option<String> {
+    let lag = head.saturating_sub(lib);
+    let needed = lag.saturating_mul(2).saturating_add(12);
+    let window = p.saturating_sub(h);
+    (window < needed).then(|| {
+        format!(
+            "P - H = {window} blocks does not cover the source's finality lag {lag} (head {head}, LIB {lib}): the \
+             upstream voter needs P - H >= 2 x lag + 12 = {needed} (it exits before H otherwise, and the snapshot of H \
+             would never finalize); agree a P of at least H + {needed} in a new event"
+        )
+    })
+}
+
 /// Leap renders contract bools as JSON bools or 0/1, and uint64 fields as numbers or decimal strings.
 fn abi_bool(v: &Value) -> Option<bool> {
     v.as_bool()
@@ -1451,6 +1467,18 @@ mod tests {
         assert!(check_stop_height(top, top + 1, 1)
             .unwrap_err()
             .contains("u32"));
+    }
+
+    #[test]
+    fn the_stop_window_must_cover_twice_the_finality_lag_plus_a_turn() {
+        // One producer: LIB one block behind the head, so P - H >= 14.
+        assert!(stop_window_finality_problem(100, 114, 90, 89).is_none());
+        assert!(stop_window_finality_problem(100, 113, 90, 89)
+            .unwrap()
+            .contains(">= 2 x lag + 12 = 14"));
+        // Upstream's own test vector: lag 40 needs 92.
+        assert!(stop_window_finality_problem(100, 192, 90, 50).is_none());
+        assert!(stop_window_finality_problem(100, 191, 90, 50).is_some());
     }
 
     fn decl() -> DeclarationExpect {

@@ -155,6 +155,8 @@ struct World {
     live_schedule: RefCell<Option<Value>>,
     /// From this head on, the source's schedule is `live_schedule` (0: from the start).
     schedule_change_at: Cell<u64>,
+    /// From head `.0` on, get_info's LIB trails the head by `.1` more blocks (a growing finality lag).
+    extra_lag: Cell<(u64, u64)>,
     /// A SIGTERM arrives while this command runs.
     stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
@@ -209,6 +211,7 @@ impl World {
             voter_writes: RefCell::new(None),
             live_schedule: RefCell::new(None),
             schedule_change_at: Cell::new(0),
+            extra_lag: Cell::new((0, 0)),
             stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
@@ -244,7 +247,11 @@ impl World {
             head_block_num: head,
             head_block_id: self.block_id(head),
             head_block_time: "2024-01-01T00:00:00.000".into(),
-            last_irreversible_block_num: head.saturating_sub(LIB_LAG),
+            last_irreversible_block_num: {
+                let (from, more) = self.extra_lag.get();
+                let more = if head >= from { more } else { 0 };
+                head.saturating_sub(LIB_LAG + more)
+            },
         }
     }
 
@@ -2556,4 +2563,34 @@ fn halt_a_pending_rollback_after_the_freeze_still_has_its_lock_held_by_run() {
     assert_eq!(w.hooks.borrow().len(), hooks, "and continued nothing");
     assert_eq!(w.resumes.get(), 0);
     assert!(journal_has(&cfg, "halt_pending_rollback_hold"));
+}
+
+#[test]
+fn halt_the_stop_window_must_cover_the_live_finality_lag_at_arm_and_before_the_freeze() {
+    // At ARM: a lag of 30 needs P - H >= 72; the event's 60 is refused before anything happens.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.extra_lag.set((0, 28));
+    let e = run(&cfg, &w).unwrap_err();
+    assert!(
+        e.contains("preflight failed") && e.contains("2 x lag + 12 = 72"),
+        "{e}"
+    );
+    assert!(w.lock_log.borrow().is_empty());
+    // The lag grows after ARM: refused right before the freeze, nothing frozen.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.extra_lag.set((70, 28));
+    assert_eq!(run(&cfg, &w), Ok(State::Aborted));
+    assert!(
+        error_message(&cfg).contains("finality lag"),
+        "{}",
+        error_message(&cfg)
+    );
+    assert!(transition(&cfg, "FROZEN").is_none());
+    assert!(w.lock_log.borrow().is_empty(), "never locked");
 }
