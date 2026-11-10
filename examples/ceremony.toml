@@ -318,7 +318,8 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # "upstream" only. Unset (the default): nothing below applies and the ceremony is unchanged.
 # With it the agent never pauses the producer itself: the producer's voter pauses it at the
 # agreed stop height P; the agent keeps the admission lock and edge freeze from H - lead until
-# that pause, converts with --leap-snapshot, pins its own checkpoint in the chain config, feeds
+# that pause, converts with --leap-snapshot and --schedule-sha256, pins its own checkpoint in the
+# chain config and the published schedule hash in the genesis, feeds
 # its voter, and builds the boot manifest with the halt pair before ignition.
 # -----------------------------------------------------------------------------
 # [halt_ceremony]
@@ -332,6 +333,12 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # declaration_digest = "<64 hex>"              # the declaration the producers vote on (written by `await` from the SIGNED
                                                  # event: coord.mjs event --declaration-digest). `run` refuses none
 # schedule_version = 0                           # the frozen schedule's version (SIGNED event: --schedule-version)
+# schedule_sha256 = "<64 hex>"                  # the PUBLISHED hash of the source's active schedule (SIGNED event:
+                                                 # --schedule-sha256; upstream `xpr_snapshot_schedule <snapshot>` prints
+                                                 # it). Checked against this node's live schedule at await, at ARM and
+                                                 # right before the freeze; passed to xpr_import_check as
+                                                 # --schedule-sha256; written into the migration genesis as
+                                                 # migration_schedule_sha256. `run` refuses none
 # min_stop_window_blocks = 12                    # P - H must be at least this (and at most 4096). Set it from the measured
                                                  # finality lag: P - H >= 2 x (head - LIB) + 12 (default 12)
 # pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
@@ -373,7 +380,8 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
                                                  # hosts); quorum = strictly more than 2/3: 21 -> 15, 4 -> 3, 1 -> 1
                                                  # (default 21)
 # successor_id_cmd = "/opt/pulsevm/bin/xpr_halt_ceremony chain-id --genesis {genesis}"   # REQUIRED. the successor
-                                                 # chain id from this node's own genesis (last 64-hex line)
+                                                 # chain id from this node's own genesis (last 64-hex line); run only
+                                                 # once that genesis carries both pins (checkpoint and schedule)
 # confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
 # manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
                                                  # before ignition (empty = a production-profile problem)

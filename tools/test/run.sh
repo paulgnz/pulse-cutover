@@ -463,4 +463,48 @@ esac
 grep -q 'STOP_WAIT=${PULSE_CUTOVER_STOP_WAIT:-90}' "$ROOT/cutover.sh" && ok "abort: default stop wait is 90s (above the 30s producer-read retry window)" || bad "abort: default stop wait is not 90s"
 grep -q "did not stop within 2s of SIGTERM" "$T/abort.out" && ok "abort: a forced kill is announced loudly" || bad "abort: missing SIGKILL warning"
 
+echo "examples/halt-voter-check.sh (halt ceremony voter check)"
+# Stubs on PATH: the unit is active and started after its config was written; journalctl prints $VC_LOG.
+VS="$T/voter-stubs"; mkdir -p "$VS"
+cat > "$VS/systemctl" <<'S'
+#!/usr/bin/env bash
+case "$1" in is-active) exit 0;; show) case "$3" in User) echo cutover-voter;; *) echo "Mon 2026-11-09 10:00:00 UTC";; esac;; esac
+S
+cat > "$VS/date" <<'S'
+#!/usr/bin/env bash
+echo 2000
+S
+cat > "$VS/stat" <<'S'
+#!/usr/bin/env bash
+echo 1000
+S
+cat > "$VS/runuser" <<'S'
+#!/usr/bin/env bash
+shift 3; "$@"
+S
+cat > "$VS/sleep" <<'S'
+#!/usr/bin/env bash
+exit 0
+S
+cat > "$VS/journalctl" <<'S'
+#!/usr/bin/env bash
+cat "$VC_LOG" 2>/dev/null; exit 0
+S
+chmod +x "$VS"/*
+echo '{}' > "$T/voter.json"
+printf '{"migration_checkpoint_sha256": "%s", "migration_schedule_sha256": "%s"}\n' "$(printf 'ab%.0s' $(seq 32))" "$(printf '5c%.0s' $(seq 32))" > "$T/pinned-genesis.json"
+printf '{"migration_checkpoint_sha256": "%s"}\n' "$(printf 'ab%.0s' $(seq 32))" > "$T/unpinned-genesis.json"
+vcheck() { VC_LOG="$T/voter.log" PATH="$VS:$PATH" bash "$ROOT/examples/halt-voter-check.sh" --config "$T/voter.json" "$@" >"$T/vc.out" 2>&1; }
+: > "$T/voter.log"
+vcheck --genesis "$T/pinned-genesis.json" --phase platform && ok "voter check: a pinned genesis and a clean log pass" || bad "voter check: clean case failed ($(cat "$T/vc.out"))"
+vcheck --genesis "$T/unpinned-genesis.json" --phase checkpoint && bad "voter check: a genesis without the schedule pin passed" \
+  || { grep -q "carries no migration_schedule_sha256" "$T/vc.out" && ok "voter check: a genesis without migration_schedule_sha256 fails" || bad "voter check: wrong message ($(cat "$T/vc.out"))"; }
+echo "[cutover-voter 2026-11-09T10:00:05Z] producer pause failed, retrying: producer pause unverified: true" > "$T/voter.log"
+vcheck --genesis "$T/pinned-genesis.json" --phase platform && bad "voter check: the pause defect line passed" \
+  || { grep -q "known upstream voter defect" "$T/vc.out" && ok "voter check: the known pause defect line fails the platform phase" || bad "voter check: defect message ($(cat "$T/vc.out"))"; }
+echo "[cutover-voter 2026-11-09T10:00:05Z] confirmation failed, retrying: the live active schedule does not hash to the migration genesis's migration_schedule_sha256: refusing to sign" > "$T/voter.log"
+vcheck --genesis "$T/pinned-genesis.json" --phase platform && bad "voter check: a schedule-pin refusal passed" \
+  || { grep -q "refuses to sign the migration genesis" "$T/vc.out" && ok "voter check: a schedule-pin refusal fails the platform phase" || bad "voter check: pin message ($(cat "$T/vc.out"))"; }
+vcheck --genesis "$T/pinned-genesis.json" --phase checkpoint && ok "voter check: the checkpoint phase does not read the signing log" || bad "voter check: checkpoint phase ($(cat "$T/vc.out"))"
+
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" = 0 ]

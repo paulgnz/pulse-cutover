@@ -30,6 +30,8 @@
     "out_file": "/var/lib/xpr-cutover-voter/confirmation.json"
   },
 
+  "_log": "What to look for in `journalctl -u xpr-cutover-voter` (upstream PR #129 at b0663ba): `H+1..<head> (P=<P>) verified empty on the local node` (its window scan; it covers through the head it read before pausing and is not repeated after a reorg above P that keeps P's id), then `confirmation <digest> height <H> declaration <digest> new-chain <id> written to <out_file>`. It never signs after `producer pause failed, retrying: producer pause unverified: true` (Leap 5.0.3 answers /v1/producer/paused with a bare boolean: a known upstream defect), nor while `confirmation failed, retrying:` names the genesis's migration_schedule_sha256 (the live schedule changed since it was published, or the genesis has no pin).",
+
   "stop_producer": {
     "_comment": "The voter pauses its own producer once the head reaches P (after the declaration finalized) and keeps re-asserting the pause. producer_api_url is THIS node's producer API, never a shared endpoint.",
     "at_pause": true,
