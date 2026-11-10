@@ -38,13 +38,22 @@ agent does instead, for its own audit (which the upstream voter does not replace
 confirmed and the head has been still for one schedule round, it reads the head (number and id) and walks ONE branch
 from it down to the cut block, each block's id being the `previous` of the block above (the head's own id at the top,
 the cut block's id below H+1), every block empty; the head id is read again after the walk and a changed head
-restarts it. The branch is journaled (`halt_window_audit`: every id, P's id, the head id, LIB). A block id commits to
-every block below it, so from then on every guard compares the head ID and LIB, not the height: before VERIFIED,
-before chain creation, before the manifest step, before ignition, and on every seal-keeping wait tick. Any difference
-(a block that arrived late, a same-height replacement above LIB) re-walks from the head down to the fork point
-(`halt_window_changed`, then a new `halt_window_audit`); a transaction there, or a replaced block P, strands the
-ceremony (HALTS after chain creation) with the lock held. The manifest step also requires the captured block P to be
-the audited branch's, so the capture, the confirmations and the audit describe one branch.
+restarts it. A block answer without its `transactions` list and `transaction_mroot` is never counted as empty. Every
+read is retried like the agent's other source reads (`source.rpc_retry_secs`), a stop request lands between blocks
+(with the lock held), and the whole walk is bounded (5 minutes, or `rpc_retry_secs` if longer). The branch is
+journaled once in full (`halt_window_audit`: every id, P's id, the head id, LIB). A block id commits to every block
+below it, so from then on every guard compares the head ID and LIB, not the height: before VERIFIED, before chain
+creation, before the manifest step, before ignition, on every seal-keeping wait tick, and after ignition on every
+live-gate and sustain tick until `on_live`. Any difference (a block that arrived late, a same-height replacement above
+LIB) re-walks from the head down to the fork point and journals only the delta (`halt_window_changed`, then a
+`halt_window_audit` with `fork` and `ids_above_fork`). Refused, stranding the ceremony (HALTING it after chain
+creation) with the lock held: a transaction on the new branch; a branch without the audited block P (P's id is
+remembered for good: a head that falls below P is refused, never taken as a branch that forgets P); a source that
+keeps producing past the audited head for longer than `pause_timeout_secs`, counted from the first such block (it is
+re-locked at once and left to its voter meanwhile); a source that cannot be read after the retries. After ignition the
+halt says that the target already runs from H's state and the operator decides with the fleet (accept, or the
+fleet-wide forced path). The manifest step also requires the captured block P to be the audited branch's, so the
+capture, the confirmations and the audit describe one branch.
 
 ## The mode
 
@@ -116,7 +125,16 @@ not yet irreversible when every producer stops and the snapshot of H never final
 A `[halt_ceremony]` node refuses an event without any of them; a node without the section refuses an event that
 carries them. `await` writes them into the derived config, and they are part of the authenticated mainnet event
 record. `await` also refuses (and re-checks on every poll) an event whose `schedule_sha256` the node's live active
-schedule (`get_producer_schedule`) does not hash to, or while a schedule change is pending or proposed.
+schedule (`get_producer_schedule`) does not hash to, or while a schedule change is pending or proposed. Each read is
+tried up to three times; a schedule that cannot be read is reported as such (`could not read the source's schedule`),
+never as a change: it refuses a new event, and leaves an accepted one accepted (ARM and the freeze re-read it and
+refuse while it cannot be read). Only a schedule read and found different withdraws an acceptance.
+
+Schedule shape: only Leap 5's `block_signing_authority_v0` form is accepted (`"authority": [0 |
+"block_signing_authority_v0", {"threshold": 1, "keys": [{"key", "weight": 1}]}]`), with no other field in the
+authority object or the key entry. The pre-2.0 `block_signing_key` form is refused: Leap 5.0.3 prints `authority` in
+both `get_producer_schedule` and `get_block_header_state`, and accepting another form would let a schedule pass that
+the published hash was never computed over.
 
 **Cross-checking the schedule hash.** The agent computes the same hash from `get_producer_schedule` (`active`; single
 K1 key, threshold 1, weight 1 per producer, as upstream requires) and checks it against the event at `await`, at ARM
@@ -188,7 +206,9 @@ rehearsal where one host runs `create_chain_cmd`, the others' `create_chain_cmd`
 | `declaration_digest` | unset | from the signed event; `run` refuses none |
 | `schedule_version` | unset | from the signed event; `run` refuses none when `ceremony_contract` is set |
 | `schedule_sha256` | unset | the published schedule hash, from the signed event; `run` refuses none; checked against the live schedule at `await`, ARM and right before the freeze; passed to the converter and written into the genesis |
-| `min_stop_window_blocks` | 12 | P − H must be at least this (and at most 4,096); set it to 2 × measured (head − LIB) + 12 (14 for a single producer, whose LIB trails the head by about one block). Independently of it, ARM and the step right before the freeze read the source's head − LIB and refuse when P − H < 2 × lag + 12, the upstream voter's own rule (`stop_window_covers_finality`; a voter that sees a shorter window before H exits) |
+| `min_stop_window_blocks` | 12 | P − H must be at least this (and at most 4,096); set it to 2 × (largest measured head − LIB + 2) + 12 (18 for a single producer, whose LIB trails the head by about one block). Independently of it, ARM and the step right before the freeze apply the upstream voter's own rule (`stop_window_covers_finality`: P − H ≥ 2 × lag + 12) to the LARGEST head − LIB sampled on every head read from ARM to the freeze, plus `lag_margin_blocks`. The upstream voter samples the lag ONCE, at its start, and exits before H if the window is too small; the lag varies across a producer round, so one low sample proves nothing |
+| `lag_window_ms` | one schedule round (`committee_size` × 6000) | the freeze is refused unless the lag was sampled over at least this long; ARM is refused when less than this remains before the freeze (ARM earlier). An agent restarted inside this window before the freeze refuses the freeze (nothing frozen) |
+| `lag_margin_blocks` | 2 | added to the largest sampled lag |
 | `pause_timeout_secs` | 1800 | after the H snapshot lands: how long to wait for head ≥ P with the producer paused and the head still; then STRANDED (lock held) |
 | `quiescence_min_ms` | `committee_size` × 6000 | the paused head must stay still this long as well as `quiescence_polls` polls (the poll count is raised to cover it). One full schedule round (12 blocks × 500 ms per producer, 126 s for 21): only then has every scheduled producer had its slot and shown it stopped; one producer turn would only show the next producer stopped. Below a round is a production-profile problem |
 | `ceremony_contract` | unset | the ceremony contract account; enables the declaration check before the lock (unset: a production-profile problem) |
@@ -438,8 +458,8 @@ review as a starting point; none has been run.
 
 | Setting | Value | Why |
 |---|---|---|
-| P − H | 20 | ≥ 2 × lag + 12 = 14 for LIB one block behind the head; a margin over it |
-| `min_stop_window_blocks` | 14 | the bound for a lag of 1 |
+| P − H | 20 | ≥ 2 × (lag + margin) + 12 = 18 for LIB one block behind the head and the default margin of 2 |
+| `min_stop_window_blocks` | 14 | the upstream voter's own bound for a lag of 1 (the agent's sampled check is stricter) |
 | `capture_poll_ms` | 100 | each header state lives about one block interval (see the header capture) |
 | `declaration_window_blocks` (K) | 2400 | ≥ H minus the block of `init`; needs H > K (the config refuses K ≥ H) |
 | `confirmation_lag_blocks` (J) | 120 | ≥ P − H |
@@ -599,7 +619,9 @@ Verified only by unit and integration tests with mock nodes and shell fakes (`sr
 - the recommended starting values;
 - the schedule hash against `xpr_snapshot_schedule` output from a real snapshot (only against an independently
   computed vector), and `get_producer_schedule`'s shape on a real Leap 5.0.3 node;
-- the branch audit and its guards against a real reorg above P, and against real `get_block` `previous` links;
+- the branch audit and its guards against a real reorg above P, against real `get_block` `previous` links, and after
+  ignition on a real target;
+- the lag sampling against a real 21-producer round;
 - `halt-capture` with `capture_poll_ms = 100` on a real one-producer chain;
 - the finality-lag stop-window check against a real chain's head − LIB;
 - the real upstream tools: `xpr_import_check --leap-snapshot --schedule-sha256`, `xpr_halt_ceremony chain-id` on a

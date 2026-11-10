@@ -103,6 +103,17 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   single-producer chain (LIB one block behind) is captured. Docs: the producer-key check's `eosio/producers`
   prerequisite, the scan tool's Host header, `confirmations_dir` on a single host, the voter's `refusing: ceremony
   already finalized` at committee size 1, and an untested single-host dry-run table.
+- From a sixth review: block P's audited id is remembered for good (a head below P, or a branch with another P, is
+  refused instead of accepted as a branch without P); the audit walk and the branch guard read through the agent's
+  bounded source retry and refuse only after it (a transient failure no longer strands), honour stop requests between
+  blocks and are bounded in time; the branch guard and the lock re-assertion run after ignition until `on_live`, and a
+  transaction or a replaced P there HALTS before `on_live` naming the operator's choice; the stop-window check uses the
+  largest head − LIB sampled from ARM to the freeze over at least `lag_window_ms` (default one schedule round) plus
+  `lag_margin_blocks` (default 2), and ARM is refused when less than that window remains; re-audits journal only the
+  delta, and a source still producing past the audited head is refused after `pause_timeout_secs`; `await` retries the
+  schedule read and reports an unreadable schedule apart from a changed one (keeping an accepted event accepted); the
+  legacy `block_signing_key` schedule form and unknown authority fields are refused; a block answer without its
+  transactions list and merkle root is never counted as empty.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 
