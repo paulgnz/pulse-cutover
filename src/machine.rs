@@ -5540,7 +5540,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 self.journal.evidence(
                     State::Frozen,
                     json!({"halt_voter_pause": {"stop_height": p, "head": info.head_block_num,
-                        "overshoot": info.head_block_num - p, "waited_ms": self.ops.now_ms().saturating_sub(started),
+                        "overshoot": info.head_block_num.saturating_sub(p), "waited_ms": self.ops.now_ms().saturating_sub(started),
                         "note": "paused by the voter at or past P and quiescent: adopted for the cut (never resumed by \
                                  this ceremony)"}}),
                 )?;
@@ -7333,7 +7333,15 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         ];
         let mut vars = vars;
         if let Some(k) = hc.declaration_window_blocks {
-            vars.push(("decl_from".into(), h.saturating_sub(k).to_string()));
+            // K < H is checked at load; never wrapped or clamped here: a window reaching below block 1 halts.
+            let Some(from) = h.checked_sub(k).filter(|f| *f >= 1) else {
+                self.abort(
+                    "halt ceremony: halt_ceremony.declaration_window_blocks reaches below block 1",
+                    json!({"h": h, "declaration_window_blocks": k}),
+                )?;
+                return Ok(false);
+            };
+            vars.push(("decl_from".into(), from.to_string()));
             vars.push(("max_declaration_lag".into(), k.to_string()));
         }
         if let Some(j) = hc.confirmation_lag_blocks {

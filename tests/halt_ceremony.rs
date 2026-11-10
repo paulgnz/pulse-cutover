@@ -2137,3 +2137,36 @@ fn halt_an_abort_whose_voter_stop_fails_records_an_incomplete_rollback() {
     assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
     assert!(journal_has(&cfg, "rollback_done"));
 }
+
+#[test]
+fn halt_config_checks_the_stop_height_before_any_arithmetic_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    config(dir.path(), "");
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    let load = |t: String| {
+        let p = dir.path().join("variant.toml");
+        std::fs::write(&p, t).unwrap();
+        Config::load(&p)
+    };
+    // P = H - 1 with J set: a refusal naming P, never an overflow (debug) or a wrapped window (release).
+    for p in [H - 1, H, 1] {
+        let e = load(text.replace(&format!("stop_height = {P}"), &format!("stop_height = {p}")))
+            .unwrap_err();
+        assert!(e.contains("must be past H"), "P = {p}: {e}");
+    }
+    // P must fit the u32 the confirmation binds.
+    let e = load(text.replace(
+        &format!("stop_height = {P}"),
+        &format!("stop_height = {}", u64::from(u32::MAX) + 1),
+    ))
+    .unwrap_err();
+    assert!(e.contains("u32") || e.contains("at most 4096"), "{e}");
+    // The committee is bounded, so the quorum and quiescence arithmetic cannot overflow.
+    let e = load(text.replace(
+        "committee_size = 4",
+        "committee_size = 18446744073709551615",
+    ))
+    .unwrap_err();
+    assert!(e.contains("committee_size"), "{e}");
+}

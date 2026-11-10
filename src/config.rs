@@ -851,7 +851,7 @@ impl HaltCeremony {
     /// The effective quiescence window: `quiescence_min_ms`, or one full schedule round.
     pub fn quiescence_ms(&self) -> u64 {
         self.quiescence_min_ms
-            .unwrap_or(self.committee_size as u64 * PRODUCER_TURN_MS)
+            .unwrap_or((self.committee_size as u64).saturating_mul(PRODUCER_TURN_MS))
     }
 }
 fn default_committee_size() -> usize {
@@ -1426,8 +1426,38 @@ impl Config {
                     .into(),
             );
         }
-        if hc.committee_size == 0 {
-            return Err("halt_ceremony.committee_size must be at least 1".into());
+        if hc.committee_size == 0 || hc.committee_size > crate::halt::MAX_COMMITTEE_SIZE {
+            return Err(format!(
+                "halt_ceremony.committee_size = {} must be within 1..={}",
+                hc.committee_size,
+                crate::halt::MAX_COMMITTEE_SIZE
+            ));
+        }
+        // The stop height first: everything below that uses P - H relies on P > H.
+        if c.freeze_height > 0 && hc.stop_height > 0 {
+            crate::halt::check_stop_height(
+                c.freeze_height,
+                hc.stop_height,
+                hc.min_stop_window_blocks,
+            )
+            .map_err(|e| format!("halt_ceremony.stop_height: {e}"))?;
+        }
+        if let (Some(j), true) = (
+            hc.confirmation_lag_blocks,
+            c.freeze_height > 0 && hc.stop_height > 0,
+        ) {
+            // P > H was checked above, so the window is defined; checked anyway, never wrapped.
+            let window = hc.stop_height.checked_sub(c.freeze_height).ok_or_else(|| {
+                format!(
+                    "halt_ceremony.stop_height = {} is not past H = {}",
+                    hc.stop_height, c.freeze_height
+                )
+            })?;
+            if j < window {
+                return Err(format!(
+                    "halt_ceremony.confirmation_lag_blocks = {j} is below P - H = {window}"
+                ));
+            }
         }
         if hc.min_stop_window_blocks == 0
             || hc.min_stop_window_blocks > crate::halt::MAX_STOP_WINDOW_BLOCKS
@@ -1498,17 +1528,6 @@ impl Config {
                 ));
             }
         }
-        if let (Some(j), true) = (
-            hc.confirmation_lag_blocks,
-            c.freeze_height > 0 && hc.stop_height > 0,
-        ) {
-            if j < hc.stop_height - c.freeze_height {
-                return Err(format!(
-                    "halt_ceremony.confirmation_lag_blocks = {j} is below P - H = {}",
-                    hc.stop_height - c.freeze_height
-                ));
-            }
-        }
         if hc.capture_stable_polls == 0 {
             return Err("halt_ceremony.capture_stable_polls must be at least 1".into());
         }
@@ -1523,14 +1542,6 @@ impl Config {
                     "halt_ceremony.ceremony_contract {n:?} is not an account name"
                 ));
             }
-        }
-        if c.freeze_height > 0 && hc.stop_height > 0 {
-            crate::halt::check_stop_height(
-                c.freeze_height,
-                hc.stop_height,
-                hc.min_stop_window_blocks,
-            )
-            .map_err(|e| format!("halt_ceremony.stop_height: {e}"))?;
         }
         Ok(())
     }
@@ -1727,7 +1738,7 @@ impl Config {
             if hc.voter_config.is_none() {
                 out.push("halt_ceremony.voter_config is not set (the voter must sign this node's own checkpoint, fed by the agent)".into());
             }
-            let round = hc.committee_size as u64 * PRODUCER_TURN_MS;
+            let round = (hc.committee_size as u64).saturating_mul(PRODUCER_TURN_MS);
             if hc.quiescence_ms() < round {
                 out.push(format!("halt_ceremony.quiescence_min_ms = {} is shorter than one schedule round ({} producers x 12 blocks x 500 ms = {round} ms)", hc.quiescence_ms(), hc.committee_size));
             }

@@ -21,6 +21,10 @@ use serde_json::{json, Value};
 /// The upstream restore gate accepts at most this many post-H blocks (H+1..P).
 pub const MAX_STOP_WINDOW_BLOCKS: u64 = 4096;
 
+/// The largest frozen schedule this agent accepts (upstream bounds a snapshot's schedule at 1,024 producers; a real
+/// committee is 21). Keeps the quorum and quiescence arithmetic far from overflow.
+pub const MAX_COMMITTEE_SIZE: usize = 1024;
+
 /// P must sit past H by at least `min_window` blocks (the operator sets it from the measured finality lag:
 /// `P - H >= 2 x (head - LIB) + 12`, or the snapshot of H never finalizes) and by at most
 /// [`MAX_STOP_WINDOW_BLOCKS`].
@@ -35,7 +39,13 @@ pub fn check_stop_height(h: u64, p: u64, min_window: u64) -> Result<(), String> 
             "stop height P = {p} must be past H = {h} (the voters pause at P; H+1..P must be empty)"
         ));
     }
-    let window = p - h;
+    // The confirmation binds H and P as u32 (upstream `HaltConfirmation`).
+    if p > u64::from(u32::MAX) {
+        return Err(format!(
+            "stop height P = {p} does not fit the u32 the upstream confirmation binds"
+        ));
+    }
+    let window = p - h; // p > h checked above
     if window < min_window {
         return Err(format!(
             "stop height P = {p} is only {window} blocks past H = {h}; halt_ceremony.min_stop_window_blocks is \
@@ -1195,6 +1205,11 @@ mod tests {
             .contains("at most 4096"));
         assert!(check_stop_height(100, 100 + MAX_STOP_WINDOW_BLOCKS, 1).is_ok());
         assert!(check_stop_height(0, 10, 1).is_err());
+        let top = u64::from(u32::MAX);
+        assert!(check_stop_height(top - 10, top, 1).is_ok());
+        assert!(check_stop_height(top, top + 1, 1)
+            .unwrap_err()
+            .contains("u32"));
     }
 
     fn decl() -> DeclarationExpect {
