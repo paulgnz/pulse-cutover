@@ -61,18 +61,22 @@ pub fn check_stop_height(h: u64, p: u64, min_window: u64) -> Result<(), String> 
     Ok(())
 }
 
-/// The upstream voter's own rule (`stop_window_covers_finality`): P − H must be at least twice the live finality lag
+/// The upstream voter's own rule (`stop_window_covers_finality`): P − H must be at least twice the finality lag
 /// (head − LIB) plus one producer turn (12 blocks), or H is still reversible when every producer stops at P and its
-/// snapshot never finalizes; a voter that sees a shorter window before H exits. Some(why) when it does not hold.
-pub fn stop_window_finality_problem(h: u64, p: u64, head: u64, lib: u64) -> Option<String> {
-    let lag = head.saturating_sub(lib);
+/// snapshot never finalizes; a voter that sees a shorter window before H exits. The voter samples head − LIB ONCE, at
+/// its start, and the lag varies across a producer round, so this agent applies the rule to the LARGEST lag it sampled
+/// (`max_lag`, over at least one schedule round) plus `margin` blocks. Some(why) when it does not hold.
+pub fn stop_window_finality_problem(h: u64, p: u64, max_lag: u64, margin: u64) -> Option<String> {
+    let lag = max_lag.saturating_add(margin);
     let needed = lag.saturating_mul(2).saturating_add(12);
     let window = p.saturating_sub(h);
     (window < needed).then(|| {
         format!(
-            "P - H = {window} blocks does not cover the source's finality lag {lag} (head {head}, LIB {lib}): the \
-             upstream voter needs P - H >= 2 x lag + 12 = {needed} (it exits before H otherwise, and the snapshot of H \
-             would never finalize); agree a P of at least H + {needed} in a new event"
+            "P - H = {window} blocks does not cover the source's finality lag (largest sampled head - LIB {max_lag}, \
+             plus a margin of {margin}): the upstream voter needs P - H >= 2 x lag + 12 and samples the lag once at its \
+             start, so this agent requires 2 x ({max_lag} + {margin}) + 12 = {needed} (a voter that sees a shorter \
+             window exits before H, and the snapshot of H would never finalize); agree a P of at least H + {needed} \
+             in a new event"
         )
     })
 }
@@ -1544,14 +1548,17 @@ mod tests {
 
     #[test]
     fn the_stop_window_must_cover_twice_the_finality_lag_plus_a_turn() {
-        // One producer: LIB one block behind the head, so P - H >= 14.
-        assert!(stop_window_finality_problem(100, 114, 90, 89).is_none());
-        assert!(stop_window_finality_problem(100, 113, 90, 89)
+        // One producer: LIB one block behind the head, no margin: P - H >= 14.
+        assert!(stop_window_finality_problem(100, 114, 1, 0).is_none());
+        assert!(stop_window_finality_problem(100, 113, 1, 0)
             .unwrap()
-            .contains(">= 2 x lag + 12 = 14"));
+            .contains("2 x (1 + 0) + 12 = 14"));
         // Upstream's own test vector: lag 40 needs 92.
-        assert!(stop_window_finality_problem(100, 192, 90, 50).is_none());
-        assert!(stop_window_finality_problem(100, 191, 90, 50).is_some());
+        assert!(stop_window_finality_problem(100, 192, 40, 0).is_none());
+        assert!(stop_window_finality_problem(100, 191, 40, 0).is_some());
+        // The margin is added to the lag: lag 1 + margin 2 needs 18.
+        assert!(stop_window_finality_problem(100, 117, 1, 2).is_some());
+        assert!(stop_window_finality_problem(100, 118, 1, 2).is_none());
     }
 
     fn decl() -> DeclarationExpect {

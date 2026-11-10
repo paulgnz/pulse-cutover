@@ -809,6 +809,15 @@ pub struct HaltCeremony {
     /// LIB trails the head by about one block, so a block's header state lives for about 500 ms. Default 100.
     #[serde(default = "default_capture_poll_ms")]
     pub capture_poll_ms: u64,
+    /// The stop-window check samples the source's finality lag (head − LIB) on every head read from ARM until the
+    /// freeze and applies the upstream voter's rule to the LARGEST sample over at least this window (the lag varies
+    /// across a producer round, and the voter samples once). Default: one schedule round (`quiescence_min_ms`'s
+    /// default). The freeze is refused when fewer milliseconds of samples exist (ARM at least this long before it).
+    #[serde(default)]
+    pub lag_window_ms: Option<u64>,
+    /// Added to the largest sampled lag before the rule (P − H >= 2 × (lag + margin) + 12). Default 2.
+    #[serde(default = "default_lag_margin_blocks")]
+    pub lag_margin_blocks: u64,
     /// File-drop source of the collected confirmations: a directory of single-signature confirmation files (each
     /// producer's voter `out_file`) or one merged file. The manifest step merges them (`halt-confirmations` does the
     /// same by hand). A network coordinator source is not implemented.
@@ -861,8 +870,17 @@ fn default_capture_stable_polls() -> u32 {
 fn default_capture_poll_ms() -> u64 {
     100
 }
+fn default_lag_margin_blocks() -> u64 {
+    2
+}
 
 impl HaltCeremony {
+    /// The finality-lag sampling window: `lag_window_ms`, or one full schedule round.
+    pub fn lag_window(&self) -> u64 {
+        self.lag_window_ms
+            .unwrap_or((self.committee_size as u64).saturating_mul(PRODUCER_TURN_MS))
+    }
+
     /// The effective quiescence window: `quiescence_min_ms`, or one full schedule round.
     pub fn quiescence_ms(&self) -> u64 {
         self.quiescence_min_ms

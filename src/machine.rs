@@ -188,6 +188,11 @@ pub struct Machine<'a, O: ChainOps> {
     halt_voter_stop_failed: Option<String>,
     /// The halt ceremony: the audited branch H+1..head (`halt_window_audit`; loaded from the journal when needed).
     halt_branch: Option<serde_json::Value>,
+    /// The halt ceremony: since when the source has been seen producing past the audited head (ms; None = it is not).
+    halt_producing_since: Option<u64>,
+    /// The halt ceremony: the finality-lag samples (head − LIB) since ARM in this process: (first sample ms, largest
+    /// lag, count).
+    halt_lag: Option<(u64, u64, u64)>,
 }
 
 /// What `pulse-cutover rollback` did. `failed` lists every step that did not succeed; the
@@ -435,14 +440,41 @@ fn branch_id_at(rec: &serde_json::Value, n: u64) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-/// The last `halt_window_audit` this journal recorded (None: none yet).
+/// The audited branch this journal recorded: the first full `halt_window_audit` (with `ids`), with every later delta
+/// (`fork`, `ids_above_fork`) folded in. None: none yet.
 fn journaled_halt_window(path: &std::path::Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines()
-        .rev()
+    let mut branch: Option<serde_json::Value> = None;
+    for rec in text
+        .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter_map(|v| v["data"].get("halt_window_audit").cloned())
-        .find(|a| a.is_object())
+        .filter(|a| a.is_object())
+    {
+        if rec["ids"].is_array() {
+            branch = Some(rec);
+            continue;
+        }
+        let (Some(base), Some(fork), Some(above)) = (
+            branch.as_ref(),
+            rec["fork"].as_u64(),
+            rec["ids_above_fork"].as_array(),
+        ) else {
+            continue;
+        };
+        let h = base["h"].as_u64().unwrap_or(0);
+        let keep = usize::try_from(fork.saturating_sub(h)).unwrap_or(0);
+        let mut ids: Vec<serde_json::Value> = base["ids"].as_array().cloned().unwrap_or_default();
+        ids.truncate(keep);
+        ids.extend(above.iter().cloned());
+        let mut full = rec.clone();
+        if let Some(o) = full.as_object_mut() {
+            o.remove("ids_above_fork");
+            o.insert("ids".into(), json!(ids));
+        }
+        branch = Some(full);
+    }
+    branch
 }
 
 /// rc.31 round 4 (review MEDIUM-1): this journal's fleet memory for `event`: peers seen VERIFIED-or-later, the relay's
@@ -742,6 +774,9 @@ enum VoterStopIntent {
     Strand,
 }
 
+/// The halt ceremony's emptiness audit walk is bounded by at least this long (or `source.rpc_retry_secs` when longer).
+const HALT_WALK_MIN_MS: u64 = 300_000;
+
 /// The halt ceremony: why a ceremony that froze is stranded instead of rolled back, and what the operator does.
 const HALT_STRAND_WHY: &str = "the halt ceremony: once the freeze started this agent never resumes the producer and \
     never lifts the admission lock or the edge freeze on its own, because the producer's voter is still armed and pauses \
@@ -916,6 +951,8 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             adopt_halt: false,
             halt_voter_stop_failed: None,
             halt_branch: None,
+            halt_producing_since: None,
+            halt_lag: None,
         }
     }
 
@@ -1582,6 +1619,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             // Every seal-keeping tick also holds the source to the audited branch (head id, LIB): a replaced block
             // is audited again at once, and a transaction strands (or, after chain creation, halts) with the lock held.
             if let Some((reason, detail)) = self.halt_branch_guard(at)? {
+                let reason = self.halt_guard_reason(&reason);
                 self.abort(&reason, detail)?;
                 return Err(self.stranded_exit()?);
             }
@@ -2441,14 +2479,35 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                         .into(),
                 );
             }
-            // The upstream voter's stop-window rule against the live finality lag (it exits before H otherwise).
-            if let Some(why) = crate::halt::stop_window_finality_problem(
-                h,
-                hc.stop_height,
-                info.head_block_num,
-                info.last_irreversible_block_num,
-            ) {
-                problems.push(format!("halt_ceremony.stop_height: {why}"));
+            // Only before the freeze (a fresh ARM, or a resume still ARMED): past it the window is spent.
+            if !resumed || self.state == State::Armed {
+                // The upstream voter's stop-window rule against the finality lag (it exits before H otherwise): a first
+                // sample now; the freeze applies it to the largest lag sampled over at least one schedule round.
+                let lag = info
+                    .head_block_num
+                    .saturating_sub(info.last_irreversible_block_num);
+                self.halt_lag = Some((self.ops.now_ms(), lag, 1));
+                if let Some(why) = crate::halt::stop_window_finality_problem(
+                    h,
+                    hc.stop_height,
+                    lag,
+                    hc.lag_margin_blocks,
+                ) {
+                    problems.push(format!("halt_ceremony.stop_height: {why}"));
+                }
+                // The lag is sampled from ARM until the freeze: ARM must come at least one sampling window before it.
+                let to_freeze_ms = h
+                    .saturating_sub(self.cfg.ceremony.freeze_lead_blocks)
+                    .saturating_sub(info.head_block_num)
+                    .saturating_mul(500);
+                if to_freeze_ms < hc.lag_window() {
+                    problems.push(format!(
+                        "halt ceremony: only about {to_freeze_ms} ms remain until the freeze, less than the finality-lag \
+                         sampling window ({} ms, halt_ceremony.lag_window_ms; one schedule round by default): ARM earlier \
+                         (a later H)",
+                        hc.lag_window()
+                    ));
+                }
             }
             // The published schedule pin, checked early (at ARM, long before the freeze) and again right before the
             // freeze: this node's live active schedule must still hash to it.
@@ -5040,6 +5099,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         let mut last_heartbeat = 0u64;
         let info = loop {
             let info = self.ops.source_info()?;
+            self.halt_note_lag(&info);
             if info.head_block_num >= freeze_at {
                 break info;
             }
@@ -5546,14 +5606,36 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             )?;
             return Ok(false);
         }
-        // The stop window against the finality lag, again right before the freeze.
+        // The stop window against the finality lag, again right before the freeze: the largest lag sampled since ARM
+        // (one more sample now), over at least the sampling window.
         let window = match self.ops.source_info() {
-            Ok(i) => crate::halt::stop_window_finality_problem(
-                self.h(),
-                hc.stop_height,
-                i.head_block_num,
-                i.last_irreversible_block_num,
-            ),
+            Ok(i) => {
+                self.halt_note_lag(&i);
+                let now = self.ops.now_ms();
+                let (first, max_lag, samples) = self.halt_lag.unwrap_or((now, 0, 0));
+                self.journal.evidence(
+                    State::Armed,
+                    json!({"halt_lag_samples": {"samples": samples,
+                        "span_ms": now.saturating_sub(first), "max_lag": max_lag,
+                        "margin": hc.lag_margin_blocks, "window_ms": hc.lag_window()}}),
+                )?;
+                if now.saturating_sub(first) < hc.lag_window() {
+                    Some(format!(
+                        "the finality lag was sampled over only {} ms, less than the sampling window ({} ms): the \
+                         largest lag over a schedule round is not known (an agent restarted shortly before the \
+                         freeze, or ARM too late)",
+                        now.saturating_sub(first),
+                        hc.lag_window()
+                    ))
+                } else {
+                    crate::halt::stop_window_finality_problem(
+                        self.h(),
+                        hc.stop_height,
+                        max_lag,
+                        hc.lag_margin_blocks,
+                    )
+                }
+            }
             Err(e) => Some(format!("cannot read the finality lag (get_info): {e}")),
         };
         if let Some(why) = window {
@@ -5635,15 +5717,20 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             .unwrap_or(0);
         let cut_id = cut_id.to_lowercase();
         let mut last = json!(null);
+        // The whole walk is bounded (every read is retried within source.rpc_retry_secs; a stop request lands between
+        // blocks, in the lock-holding stop path).
+        let limit_ms = self.cfg.rpc_retry_ms().max(HALT_WALK_MIN_MS);
+        let deadline = self.ops.now_ms().saturating_add(limit_ms);
         for attempt in 0..5 {
-            let before = match self.ops.source_info() {
+            let before = match self
+                .halt_read("get_info (halt emptiness audit)", |o| o.source_info())?
+            {
                 Ok(i) => i,
-                Err(e) => {
-                    return Ok(Err((
-                        "burn-off audit could not read the source head".into(),
-                        json!({"cut_height": cut, "error": e}),
-                    )))
-                }
+                Err(e) => return Ok(Err((
+                    "burn-off audit could not read the source head (after the source read retries)"
+                        .into(),
+                    json!({"cut_height": cut, "error": e, "unreadable": true}),
+                ))),
             };
             let head = before.head_block_num;
             if head <= cut {
@@ -5658,18 +5745,30 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             let mut broken = None;
             let mut n = head;
             while n > cut {
+                self.stop_point()?;
+                if self.ops.now_ms() > deadline {
+                    return Ok(Err((
+                        format!(
+                            "halt ceremony: the emptiness audit walk did not finish within {} s",
+                            limit_ms / 1000
+                        ),
+                        json!({"cut_height": cut, "at_block": n, "head": head}),
+                    )));
+                }
                 if let Some(k) = known.and_then(|k| branch_id_at(k, n)) {
                     if k == expect {
                         fork = Some(n);
                         break;
                     }
                 }
-                let b = match self.ops.source_block(n, None) {
+                let b = match self.halt_read("get_block (halt emptiness audit)", |o| {
+                    o.source_block(n, None)
+                })? {
                     Ok(b) => b,
                     Err(e) => {
                         return Ok(Err((
-                            "burn-off audit could not read a post-cut block".into(),
-                            json!({"block": n, "cut_height": cut, "error": e}),
+                            "burn-off audit could not read a post-cut block (after the source read retries)".into(),
+                            json!({"block": n, "cut_height": cut, "error": e, "unreadable": true}),
                         )))
                     }
                 };
@@ -5708,7 +5807,9 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     );
                 }
             }
-            let after = self.ops.source_info().ok();
+            let after = self
+                .halt_read("get_info (halt emptiness audit)", |o| o.source_info())?
+                .ok();
             let steady = after
                 .as_ref()
                 .is_some_and(|a| a.head_block_id.eq_ignore_ascii_case(&before.head_block_id));
@@ -5748,14 +5849,16 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 .map(|m| known.and_then(|k| branch_id_at(k, m)).unwrap_or_default())
                 .collect();
             ids.extend(fresh.into_iter().rev().map(|(_, id, _)| id));
-            return Ok(Ok(halt_window_record(
+            let mut rec = halt_window_record(
                 cut,
                 head,
                 p,
                 &before.head_block_id,
                 before.last_irreversible_block_num,
                 &ids,
-            )));
+            );
+            rec["fork"] = json!(fork);
+            return Ok(Ok(rec));
         }
         Ok(Err((
             "halt ceremony: the blocks after the cut kept changing while they were audited".into(),
@@ -5763,12 +5866,34 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         )))
     }
 
+    /// A source read with the agent's bounded retry (`src_retry`: transient errors are retried within
+    /// `source.rpc_retry_secs`, a stop request lands in the stop path). Ok(Err(e)) = could not be read after that; a
+    /// stop is the outer Err.
+    fn halt_read<T>(
+        &mut self,
+        what: &str,
+        f: impl Fn(&O) -> Result<T, String>,
+    ) -> Result<Result<T, String>, String> {
+        match self.src_retry(what, f) {
+            Ok(v) => Ok(Ok(v)),
+            Err(e) if e.starts_with(crate::stop::STOPPED) => Err(e),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
     /// The halt ceremony, after the emptiness audit, at every later guard (before VERIFIED, chain creation, the manifest
-    /// step and ignition, and on every seal-keeping wait tick): the source's head id must be the audited branch's head
-    /// id and LIB must not have gone back. A block id commits to its whole branch, so an equal head id is the same
-    /// branch; any difference re-audits from the fork point (`halt_branch_audit` with the known branch), journals
-    /// `halt_window_changed` and the new `halt_window_audit`, and refuses when a transaction landed or block P was
-    /// replaced (the capture and the confirmations bind P's audited id). Ok(Some((reason, detail))) = the caller aborts.
+    /// step and ignition, on every seal-keeping wait tick, and after ignition until LIVE): the source's head id must be
+    /// the audited branch's head id and LIB must not have gone back. A block id commits to its whole branch, so an equal
+    /// head id is the same branch; any difference re-audits from the fork point (`halt_branch_audit` with the known
+    /// branch), journals `halt_window_changed` and the delta of the new branch (`halt_window_audit` with `fork` and
+    /// `ids_above_fork`), and refuses:
+    /// - a transaction on the new branch;
+    /// - a branch without the audited block P: P's audited id is kept for good (a head below P is refused, never taken
+    ///   as a branch that forgets P), because the capture and the confirmations bind it;
+    /// - a source still producing past the audited head after `pause_timeout_secs` (its voter did not re-pause it).
+    ///
+    /// Reads are retried (`halt_read`); a source that cannot be read after the retries is a refusal too. Ok(Some((reason,
+    /// detail))) = the caller aborts.
     #[allow(clippy::type_complexity)]
     fn halt_branch_guard(
         &mut self,
@@ -5793,12 +5918,21 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 )))
             }
         };
-        let info = match self.ops.source_info() {
+        let Some(audited_p) = known["p_block_id"].as_str().map(str::to_lowercase) else {
+            return Ok(Some((
+                "halt ceremony: the audited branch has no block P".into(),
+                json!({"at": at, "audited_through": known["through"]}),
+            )));
+        };
+        let info = match self.halt_read("get_info (halt branch guard)", |o| o.source_info())? {
             Ok(i) => i,
             Err(e) => {
                 return Ok(Some((
-                    format!("halt ceremony: cannot read the source head to compare it with the audited branch ({e})"),
-                    json!({"at": at}),
+                    format!(
+                        "halt ceremony: the source head could not be read to compare it with the audited branch, \
+                         after the source read retries ({e})"
+                    ),
+                    json!({"at": at, "unreadable": true}),
                 )))
             }
         };
@@ -5809,6 +5943,16 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         if same_head && lib_ok && known["ids"].is_array() {
             self.halt_branch = Some(known);
             return Ok(None);
+        }
+        let p = known["p"].as_u64().unwrap_or(0);
+        if info.head_block_num < p {
+            return Ok(Some((
+                "halt ceremony: the source head fell below P after the emptiness audit (a branch without the audited \
+                 block P; the capture and the confirmations bind its id)"
+                    .into(),
+                json!({"at": at, "head": info.head_block_num, "head_id": info.head_block_id, "p": p,
+                    "audited_p_block_id": audited_p}),
+            )));
         }
         self.journal.evidence(
             self.state,
@@ -5825,18 +5969,56 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(Some((reason, detail)));
             }
         };
-        if let (Some(old), Some(new)) = (known["p_block_id"].as_str(), rec["p_block_id"].as_str()) {
-            if !old.eq_ignore_ascii_case(new) {
+        if rec["p_block_id"].as_str().map(str::to_lowercase).as_deref() != Some(audited_p.as_str())
+        {
+            return Ok(Some((
+                "halt ceremony: block P was replaced after the emptiness audit (the capture and the confirmations bind \
+                 its audited id)"
+                    .into(),
+                json!({"at": at, "audited_p_block_id": audited_p, "now": rec["p_block_id"]}),
+            )));
+        }
+        // Blocks past the audited head: the source is producing after the pause should hold. Re-locked at once; its
+        // voter re-pauses it (a nodeos restart clears the pause), bounded by pause_timeout_secs.
+        let through = known["through"].as_u64().unwrap_or(0);
+        if rec["through"].as_u64().unwrap_or(0) > through {
+            // Measured from the FIRST block seen past the pause in this run, never reset: production that stops and
+            // starts again is not given a fresh timeout each time (fail closed).
+            let now = self.ops.now_ms();
+            let since = *self.halt_producing_since.get_or_insert(now);
+            let timeout_ms = self
+                .cfg
+                .halt_ceremony
+                .as_ref()
+                .map(|hc| hc.pause_timeout_secs.saturating_mul(1000))
+                .unwrap_or(0);
+            self.check_admission_lock(
+                "the source produces after the pause (halt branch guard)",
+                None,
+                true,
+            )?;
+            if now.saturating_sub(since) > timeout_ms {
                 return Ok(Some((
-                    "halt ceremony: block P was replaced after the emptiness audit (the capture and the confirmations \
-                     bind its audited id)"
+                    "halt ceremony: the source keeps producing after the pause (its voter did not re-pause it within \
+                     halt_ceremony.pause_timeout_secs)"
                         .into(),
-                    json!({"at": at, "audited_p_block_id": old, "now": new}),
+                    json!({"at": at, "audited_through": through, "head": rec["through"],
+                        "producing_for_ms": now.saturating_sub(since)}),
                 )));
             }
         }
+        // Journal the delta only: the fork point, the new head and the ids above the fork.
+        let fork = rec["fork"].as_u64().unwrap_or(cut);
+        let above: Vec<serde_json::Value> = (fork + 1..=rec["through"].as_u64().unwrap_or(fork))
+            .filter_map(|n| branch_id_at(&rec, n).map(serde_json::Value::from))
+            .collect();
+        let mut delta = rec.clone();
+        if let Some(o) = delta.as_object_mut() {
+            o.remove("ids");
+            o.insert("ids_above_fork".into(), json!(above));
+        }
         self.journal
-            .evidence(self.state, json!({"halt_window_audit": rec.clone()}))?;
+            .evidence(self.state, json!({"halt_window_audit": delta}))?;
         self.halt_branch = Some(rec);
         Ok(None)
     }
@@ -5861,11 +6043,50 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         Some(format!("{last} (unknown is never yes)"))
     }
 
+    /// The halt ceremony: one finality-lag sample (head − LIB) from a head read between ARM and the freeze.
+    fn halt_note_lag(&mut self, info: &crate::ops::ChainInfo) {
+        if self.cfg.halt_ceremony.is_some() {
+            let lag = info
+                .head_block_num
+                .saturating_sub(info.last_irreversible_block_num);
+            let now = self.ops.now_ms();
+            let (first, max, n) = self.halt_lag.unwrap_or((now, 0, 0));
+            self.halt_lag = Some((first, max.max(lag), n + 1));
+        }
+    }
+
+    /// The halt ceremony after ignition, until LIVE: every wait tick keeps the seal (the lock re-asserted after a nodeos
+    /// restart) and holds the source to the audited branch; a transaction or a replaced P HALTS before `on_live`, with
+    /// the lock held. Without the halt ceremony (or before the pause was adopted): a plain sleep.
+    fn halt_post_ignite_wait(&mut self, ms: u64) -> Result<(), String> {
+        if self.halt_froze() && self.pause_adopted {
+            self.hold_source_sealed("after ignition, before LIVE")?;
+        }
+        self.ops.sleep_ms(ms);
+        Ok(())
+    }
+
+    /// A branch-guard refusal's reason, with what it means once the target has been ignited.
+    fn halt_guard_reason(&self, reason: &str) -> String {
+        if self.state == State::Ignited {
+            format!(
+                "{reason}. AFTER IGNITION: the target already runs from H's state and nothing was rolled back; writes \
+                 stay frozen and the old chain locked. The operator decides with the fleet: accept the new chain (after \
+                 a fleet-wide decision, `pulse-cutover unhalt --config <file> --i-understand`, then `run`), or the \
+                 documented fleet-wide forced path (stop the voter, then `./cutover.sh abort --force-after-ignite \
+                 --force-stranded --i-understand`)"
+            )
+        } else {
+            reason.to_string()
+        }
+    }
+
     /// `halt_branch_guard` at a decision point: Ok(false) after aborting (a strand before chain creation, a halt after).
     fn halt_branch_ok(&mut self, at: &str) -> Result<bool, String> {
         match self.halt_branch_guard(at)? {
             None => Ok(true),
             Some((reason, detail)) => {
+                let reason = self.halt_guard_reason(&reason);
                 self.abort(&reason, detail)?;
                 Ok(false)
             }
@@ -9301,7 +9522,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     if advanced {
                         last_head = info.map(|i| i.head_block_num).unwrap_or(last_head);
                     }
-                    self.ops.sleep_ms(self.cfg.poll_ms);
+                    self.halt_post_ignite_wait(self.cfg.poll_ms)?;
                     continue;
                 }
                 self.abort(
@@ -9322,7 +9543,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 return Ok(json!({"sustain_secs": self.cfg.target.live_sustain_secs,
                                  "worst_gap_ms": worst_gap.max(t1.saturating_sub(last_change)), "head_at_end": last_head}));
             }
-            self.ops.sleep_ms(self.cfg.poll_ms);
+            self.halt_post_ignite_wait(self.cfg.poll_ms)?;
         }
     }
 
@@ -9768,11 +9989,15 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     break info;
                 }
             }
-            self.ops.sleep_ms(self.cfg.poll_ms);
+            self.halt_post_ignite_wait(self.cfg.poll_ms)?;
         };
         self.degraded_cleared("live_gate")?;
         let reached_goal_ts = self.ops.now_ms();
         let sustained = self.sustain_live(State::Ignited)?;
+        // The halt ceremony: the old chain is still the audited branch right before on_live reopens writes.
+        if !self.halt_branch_ok("before on_live")? {
+            return Ok(()); // halted inside, the lock held
+        }
         let Some(on_live) = self.run_on_live(State::Ignited)? else {
             return Ok(());
         };
