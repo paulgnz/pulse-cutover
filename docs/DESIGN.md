@@ -662,7 +662,7 @@ designed in [DESIGN-authority-boundary.md](DESIGN-authority-boundary.md).
 | Any transaction in H+1…pause, or an unreadable block, or an answer that is not that block with a `transactions` array | burn-off audit (fails closed) | FROZEN | abort; the detail names the producer of each offending block (rc.32) |
 | sha256 ≠ manifest; imported head, chain_id or block id ≠ the pinned cut; fingerprints ≠ goldens; staged copy hash differs | verify | SNAPSHOTTED | abort |
 | Two imports disagree | dual import (R9) | SNAPSHOTTED | abort; a VM bug to report upstream |
-| Upstream: export/import/fingerprint fails; sidecar missing or inconsistent; artifact not bound to the cut; no `compare_bin`; `xpr_19_table_compare` fails (on a table not in `rehearsal_allow_compare_mismatch`, with a signature other than that table's known difference, or naming no table) or exits 0 without a matching line for every required table; no non-empty `state_root` | upstream pipeline | SNAPSHOTTED | abort |
+| Upstream: export/import/fingerprint fails; sidecar missing or inconsistent; artifact not bound to the cut; no `compare_bin`; `xpr_19_table_compare` fails (on a table not in `rehearsal_allow_compare_mismatch`, with a signature other than that table's known difference, or naming no table) or exits 0 without a matching line for every required table that is not proven empty on both sides (closing line + `import_summary` count 0); no non-empty `state_root` | upstream pipeline | SNAPSHOTTED | abort |
 | Signer material: chain config would land in a group/world-writable or foreign-owned directory; a private key in `genesis_base` (shared) | preflight; write time | ARMED / SNAPSHOTTED | abort |
 | Upstream: the full cut block cannot be fetched, does not pack, or its computed id ≠ the cut block id; boot artifacts cannot be written | boot artifacts | SNAPSHOTTED | abort |
 | Rehearsal override configured for XPR mainnet | config load / preflight | — / ARMED | refused / abort |
@@ -1029,8 +1029,11 @@ selected by `[ceremony] import_backend = "fork" | "upstream"`:
   **verification is upstream's own tooling**: `xpr_19_table_compare` (a
   wire-level nodeos-vs-Arena comparison of all 19 tables; any mismatch fails
   the ceremony; since rc.21 `compare_bin` is **required** (no VERIFIED without it), an exit 0
-  must show a matching line for every required table, and the rehearsal allowlist accepts only
-  each table's known v1.0.0 difference) plus `xpr_state_fingerprint` (whole-state root, which
+  must show a matching line for every required table (or prove the table empty on both sides: the
+  compare printed its closing line, which follows its loop over every table, and this run's checkpoint
+  manifest counts 0 source rows for it in `import_summary`; the compare prints nothing only for a table
+  absent from both sides, and the two sidecar tables are always required), and the rehearsal allowlist
+  accepts only each table's known v1.0.0 difference) plus `xpr_state_fingerprint` (whole-state root, which
   must be non-empty —
   journaled, and golden-comparable across operators via `[upstream] golden_state_root`).
   Every artifact is bound back to the ceremony's pinned cut: the export

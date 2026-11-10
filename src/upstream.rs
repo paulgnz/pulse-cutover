@@ -644,26 +644,31 @@ pub fn run_pipeline_exec<O: ChainOps>(
             match res {
                 Ok(out) => {
                     // Exit 0 is not enough: the output must show a matching line for every required
-                    // table (a tool that compared nothing, or a different tool, must not certify).
+                    // table (a tool that compared nothing, or a different tool, must not certify), except a table
+                    // proven empty on both sides (`classify_unreported_tables`).
                     let missing = compare_missing_tables(&out, &[]);
-                    if !missing.is_empty() {
+                    let (empty, refused) =
+                        classify_unreported_tables(&missing, &out, "passed", &checkpoint_manifest);
+                    if !refused.is_empty() {
                         progress(
-                            json!({"upstream_19_table_compare": {"result": "INCOMPLETE", "missing_tables": missing, "output": out}}),
+                            json!({"upstream_19_table_compare": {"result": "INCOMPLETE", "missing_tables": missing, "refused": refused, "output": out}}),
                         );
                         return Err(PipelineError::Failed(format!(
                             "xpr_19_table_compare exited 0 but did not report a matching line for every required table \
                              (missing: {}): not a verification",
-                            missing.join(", ")
+                            refused.join(", ")
                         )));
                     }
-                    progress(json!({
-                        "upstream_19_table_compare": {
-                            "result": "MATCH",
-                            "tables": out.lines().collect::<Vec<_>>(),
-                            "report": report.display().to_string(),
-                            "compare_wall_ms": wall,
-                        }
-                    }));
+                    let mut matched = json!({
+                        "result": "MATCH",
+                        "tables": out.lines().collect::<Vec<_>>(),
+                        "report": report.display().to_string(),
+                        "compare_wall_ms": wall,
+                    });
+                    if !empty.is_empty() {
+                        matched["empty_on_both_sides"] = json!(empty);
+                    }
+                    progress(json!({ "upstream_19_table_compare": matched }));
                     (Some(out), Some(report), vec![])
                 }
                 Err(e) => {
@@ -684,14 +689,16 @@ pub fn run_pipeline_exec<O: ChainOps>(
                         }
                     }
                     let missing = compare_missing_tables(&e, &failing);
-                    if !missing.is_empty()
+                    let (empty, refused) =
+                        classify_unreported_tables(&missing, &e, "FAILED", &checkpoint_manifest);
+                    if !refused.is_empty()
                         && !allow.is_empty()
                         && not_allowed.is_empty()
                         && !failing.is_empty()
                     {
                         not_allowed.push(format!(
                             "required table(s) not reported: {}",
-                            missing.join(", ")
+                            refused.join(", ")
                         ));
                     }
                     if allow.is_empty() || failing.is_empty() || !not_allowed.is_empty() {
@@ -722,18 +729,20 @@ pub fn run_pipeline_exec<O: ChainOps>(
                              re-serialization disagree (verification failure){why}: {e}"
                         )));
                     }
-                    progress(json!({
-                        "upstream_19_table_compare": {
-                            "result": "MISMATCH ALLOWED BY REHEARSAL OVERRIDE",
-                            "REHEARSAL_ONLY": "upstream.rehearsal_allow_compare_mismatch is set: this is NOT a valid verification for a real cut",
-                            "failing_tables": failing,
-                            "known_differences": known.iter().map(|(t, sig)| json!({"table": t, "matched": sig})).collect::<Vec<_>>(),
-                            "rehearsal_allow_compare_mismatch": allow,
-                            "output": e,
-                            "report": report.display().to_string(),
-                            "compare_wall_ms": wall,
-                        }
-                    }));
+                    let mut allowed = json!({
+                        "result": "MISMATCH ALLOWED BY REHEARSAL OVERRIDE",
+                        "REHEARSAL_ONLY": "upstream.rehearsal_allow_compare_mismatch is set: this is NOT a valid verification for a real cut",
+                        "failing_tables": failing,
+                        "known_differences": known.iter().map(|(t, sig)| json!({"table": t, "matched": sig})).collect::<Vec<_>>(),
+                        "rehearsal_allow_compare_mismatch": allow,
+                        "output": e,
+                        "report": report.display().to_string(),
+                        "compare_wall_ms": wall,
+                    });
+                    if !empty.is_empty() {
+                        allowed["empty_on_both_sides"] = json!(empty);
+                    }
+                    progress(json!({ "upstream_19_table_compare": allowed }));
                     (Some(e), Some(report), failing)
                 }
             }
@@ -1004,6 +1013,102 @@ pub fn compare_missing_tables(output: &str, failing: &[String]) -> Vec<String> {
         })
         .map(|t| t.to_string())
         .collect()
+}
+
+/// Required tables the compare reads from the source SHiP log, each with the `import_summary` field of
+/// xpr_import_check's checkpoint manifest that counts the same source rows (the importer decodes every row of every
+/// delta of that log and counts each row once, under exactly one of these fields). Only these tables can be
+/// `empty on both sides`. Not listed, so a missing line for them is never accepted: `protocol_state` (its summary
+/// field counts activated features, not rows) and the two sidecar tables `transaction` and `dynamic_global_property`
+/// (the compare always prints a line for them).
+const SOURCE_ROW_COUNT_FIELDS: &[(&str, &str)] = &[
+    ("account", "accounts"),
+    ("account_metadata", "account_metadata"),
+    ("code", "code_rows"),
+    ("contract_table", "contract_tables"),
+    ("contract_row", "contract_rows"),
+    ("contract_index64", "index64_rows"),
+    ("contract_index128", "index128_rows"),
+    ("contract_index256", "index256_rows"),
+    ("contract_index_double", "index_double_rows"),
+    ("global_property", "global_properties"),
+    ("permission", "permissions"),
+    ("permission_link", "permission_links"),
+    ("resource_limits", "resource_limits"),
+    ("resource_usage", "resource_usage"),
+    ("resource_limits_state", "resource_states"),
+    ("resource_limits_config", "resource_configs"),
+];
+
+/// Judge the required tables the compare printed NO line for (`missing`, from [`compare_missing_tables`]).
+/// Returns (accepted: `{table, evidence}` records, refused: `"<table> (<reason>)"`).
+///
+/// Why an absence can mean "empty on both sides": `xpr_19_table_compare` loops over its fixed table list and, for
+/// each, prints `table <name>: rows=…` when both sides hash equal and are present, a `nodeos=… arena=…` line when they
+/// differ, and NOTHING only when the table is absent from the source SHiP log AND from Arena's re-serialization (a
+/// full-state SHiP log carries no delta for an empty table). It has no other skip: every error returns before the
+/// loop, and its closing line (`… nodeos/Arena comparison passed` on exit 0, `… FAILED` otherwise) is printed only
+/// after it. The output alone cannot tell that apart from a tool that skipped a table, so an absence is accepted only
+/// with all of:
+/// - the closing line for this exit status (`completed_word`: `passed` or `FAILED`), so the loop ran to its end;
+/// - a table whose source rows the importer counts ([`SOURCE_ROW_COUNT_FIELDS`]);
+/// - the checkpoint manifest this run's import wrote (already bound to the cut's height and block id) showing
+///   `import_summary.<field> = 0`: the importer read the same SHiP log and found no row for it.
+///
+/// A count above 0 (the source has rows: the compare skipped or lost the table), a missing count, or a missing closing
+/// line is refused, naming the table and the reason.
+pub fn classify_unreported_tables(
+    missing: &[String],
+    output: &str,
+    completed_word: &str,
+    checkpoint_manifest: &Value,
+) -> (Vec<Value>, Vec<String>) {
+    let completed = regex::Regex::new(&format!(
+        r"\d+-table nodeos/Arena comparison {}\b",
+        regex::escape(completed_word)
+    ))
+    .expect("regex")
+    .is_match(output);
+    let mut accepted = vec![];
+    let mut refused = vec![];
+    for t in missing {
+        let Some((_, field)) = SOURCE_ROW_COUNT_FIELDS.iter().find(|(n, _)| n == t) else {
+            refused.push(if matches!(t.as_str(), "transaction" | "dynamic_global_property") {
+                format!("{t} (the compare always prints this table: no line means it was not compared)")
+            } else {
+                format!("{t} (the importer reports no source row count for this table, so its absence cannot be shown to mean empty)")
+            });
+            continue;
+        };
+        if !completed {
+            refused.push(format!(
+                "{t} (no closing 'nodeos/Arena comparison {completed_word}' line: the compare may not have reached it)"
+            ));
+            continue;
+        }
+        match checkpoint_manifest
+            .get("import_summary")
+            .and_then(|s| s.get(*field))
+            .and_then(Value::as_u64)
+        {
+            Some(0) => accepted.push(json!({
+                "table": t,
+                "evidence": format!(
+                    "empty on both sides: no compare line, the compare completed, and the importer counted \
+                     import_summary.{field} = 0 source rows"
+                ),
+            })),
+            Some(n) => refused.push(format!(
+                "{t} (the source has {n} rows for it, import_summary.{field}, but the compare printed no line: \
+                 it skipped or lost the table)"
+            )),
+            None => refused.push(format!(
+                "{t} (the checkpoint manifest has no import_summary.{field} row count to show the source has no rows \
+                 for it)"
+            )),
+        }
+    }
+    (accepted, refused)
 }
 
 /// Does `table`'s failure in the compare output match its KNOWN v1.0.0 difference? Ok(description)
@@ -2108,6 +2213,87 @@ mod tests {
             CHAIN
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_unreported_table_is_accepted_only_when_provably_empty_on_both_sides() {
+        let summary = json!({"import_summary": {"index64_rows": 0, "permission_links": 0, "index128_rows": 7}});
+        let lines = |omit: &[&str], closing: &str| {
+            let mut o: String = REQUIRED_COMPARE_TABLES
+                .iter()
+                .filter(|t| !omit.contains(t))
+                .map(|t| format!("table {t}: rows=1 sha256=aa\n"))
+                .collect();
+            o.push_str(closing);
+            o
+        };
+        let missing = |o: &str| compare_missing_tables(o, &[]);
+        // Nothing missing: nothing to judge.
+        let full = lines(&[], "21-table nodeos/Arena comparison passed");
+        assert_eq!(
+            classify_unreported_tables(&missing(&full), &full, "passed", &summary),
+            (vec![], vec![])
+        );
+        // Exit 0, zero source rows: accepted.
+        let o = lines(
+            &["contract_index64", "permission_link"],
+            "21-table nodeos/Arena comparison passed",
+        );
+        let (ok, refused) = classify_unreported_tables(&missing(&o), &o, "passed", &summary);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0]["table"], "contract_index64");
+        // The failed command's form (stderr, then stdout on the same line): the closing line still counts for FAILED,
+        // never for `passed`.
+        let failed = format!(
+            "`cmp` exited 1: table global_property: nodeos=… arena=…\n21-table nodeos/Arena comparison FAILED {}",
+            lines(&["permission_link", "global_property"], "")
+        );
+        let m = compare_missing_tables(&failed, &["global_property".to_string()]);
+        assert_eq!(m, ["permission_link"]);
+        assert_eq!(
+            classify_unreported_tables(&m, &failed, "FAILED", &summary)
+                .0
+                .len(),
+            1
+        );
+        assert_eq!(
+            classify_unreported_tables(&m, &failed, "passed", &summary)
+                .1
+                .len(),
+            1
+        );
+        // Rows on the source, no count, no manifest summary, protocol_state, a sidecar table: refused.
+        let o = lines(
+            &[
+                "contract_index128",
+                "contract_index256",
+                "protocol_state",
+                "dynamic_global_property",
+            ],
+            "21-table nodeos/Arena comparison passed",
+        );
+        let (ok, refused) = classify_unreported_tables(&missing(&o), &o, "passed", &summary);
+        assert!(ok.is_empty());
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert!(refused[0].starts_with("contract_index128 (the source has 7 rows"));
+        assert!(refused[1].starts_with("contract_index256 (the checkpoint manifest has no"));
+        assert!(refused[2].starts_with("protocol_state (the importer reports no source row count"));
+        assert!(refused[3].starts_with("dynamic_global_property (the compare always prints"));
+        let o = lines(
+            &["permission_link"],
+            "21-table nodeos/Arena comparison passed",
+        );
+        assert_eq!(
+            classify_unreported_tables(&missing(&o), &o, "passed", &json!({}))
+                .1
+                .len(),
+            1
+        );
+        // No closing line: the loop may not have reached the table.
+        let o = lines(&["permission_link"], "");
+        let (ok, refused) = classify_unreported_tables(&missing(&o), &o, "passed", &summary);
+        assert!(ok.is_empty() && refused[0].contains("no closing"));
     }
 
     #[test]
