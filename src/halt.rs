@@ -145,6 +145,178 @@ pub fn declaration_problem(rows: &[Value], want: &DeclarationExpect) -> Option<S
     }
 }
 
+// ------------------------------------------------------------------------------------------------ schedule pin --
+
+fn push_varuint32(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// The published schedule hash, exactly as upstream's `pack_schedule_hash` (pulsevm_database `source_schedule.rs`)
+/// computes it: sha256 of Leap's `fc::raw::pack` of a `producer_authority_schedule` made of single-key, weight-one
+/// producers: the version (u32 little endian), the member count (varuint32), then per producer, in schedule order,
+/// the name (u64 little endian), the authority variant tag 0 (`block_signing_authority_v0`), the threshold 1 (u32
+/// little endian), the key count 1 (varuint32), the key type tag 0 (K1), the 33-byte compressed key and the weight 1
+/// (u16 little endian). The value `xpr_snapshot_schedule <snapshot>` prints as `schedule sha256 (publish this and pin
+/// it in the migration genesis): <hex>`, `xpr_import_check --schedule-sha256` requires and the migration genesis pins
+/// as `migration_schedule_sha256`.
+pub fn pack_schedule_hash(version: u32, members: &[(u64, [u8; 33])]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut packed = Vec::with_capacity(8 + members.len() * 48);
+    packed.extend_from_slice(&version.to_le_bytes());
+    // Bounded by MAX_COMMITTEE_SIZE in every caller; a count that does not fit is clamped, never wrapped.
+    push_varuint32(
+        u32::try_from(members.len()).unwrap_or(u32::MAX),
+        &mut packed,
+    );
+    for (producer, key) in members {
+        packed.extend_from_slice(&producer.to_le_bytes());
+        packed.push(0);
+        packed.extend_from_slice(&1u32.to_le_bytes());
+        push_varuint32(1, &mut packed);
+        packed.push(0);
+        packed.extend_from_slice(key);
+        packed.extend_from_slice(&1u16.to_le_bytes());
+    }
+    sha2::Sha256::digest(&packed).into()
+}
+
+/// One active schedule as the published hash covers it: its version and its producers in schedule order, each with
+/// its single K1 block-signing key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSchedule {
+    pub version: u32,
+    pub producers: Vec<(String, [u8; 33])>,
+}
+
+impl PinnedSchedule {
+    /// The schedule from a `get_producer_schedule` answer's `active` (or a header state's `active_schedule`): the
+    /// Leap 5 shape (`authority = [<tag>, {threshold, keys: [{key, weight}]}]`) or the legacy `block_signing_key`.
+    /// Refused, as upstream's converter refuses them: anything but exactly one K1 key of weight 1 with threshold 1, a
+    /// version that is not a u32, a duplicate producer, an empty or oversized schedule.
+    pub fn from_active(active: &Value) -> Result<Self, String> {
+        let version = active["version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                format!(
+                    "the active schedule has no u32 version: {}",
+                    active["version"]
+                )
+            })?;
+        let list = active["producers"]
+            .as_array()
+            .ok_or("the active schedule has no producers list")?;
+        if list.is_empty() || list.len() > MAX_COMMITTEE_SIZE {
+            return Err(format!(
+                "the active schedule has {} producers (1..={MAX_COMMITTEE_SIZE} supported)",
+                list.len()
+            ));
+        }
+        let mut producers: Vec<(String, [u8; 33])> = Vec::with_capacity(list.len());
+        for p in list {
+            let name = p["producer_name"]
+                .as_str()
+                .ok_or("a schedule entry has no producer_name")?;
+            let key = if let Some(auth) = p.get("authority").filter(|a| !a.is_null()) {
+                let a = &auth[1];
+                let keys = a["keys"].as_array().cloned().unwrap_or_default();
+                let threshold = a["threshold"].as_u64();
+                match keys.as_slice() {
+                    [k] if threshold == Some(1) && k["weight"].as_u64() == Some(1) => k["key"]
+                        .as_str()
+                        .ok_or_else(|| format!("schedule entry {name} has no key"))?
+                        .to_string(),
+                    _ => {
+                        return Err(format!(
+                            "scheduled producer {name} is not a single K1 key with threshold 1 and weight 1 (the \
+                             published schedule hash covers only that form)"
+                        ))
+                    }
+                }
+            } else {
+                p["block_signing_key"]
+                    .as_str()
+                    .ok_or_else(|| format!("schedule entry {name} has no signing key"))?
+                    .to_string()
+            };
+            crate::upstream::name_to_u64(name)?;
+            if producers.iter().any(|(n, _)| n == name) {
+                return Err(format!("the active schedule names {name} twice"));
+            }
+            producers.push((name.to_string(), crate::keys::parse_public_k1(&key)?));
+        }
+        Ok(PinnedSchedule { version, producers })
+    }
+
+    /// [`pack_schedule_hash`] of this schedule, as 64 lowercase hex.
+    pub fn sha256_hex(&self) -> Result<String, String> {
+        let members = self
+            .producers
+            .iter()
+            .map(|(n, k)| crate::upstream::name_to_u64(n).map(|v| (v, *k)))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(hex::encode(pack_schedule_hash(self.version, &members)))
+    }
+}
+
+/// Why the source's live schedule (a `get_producer_schedule` answer) is not the published one this ceremony pinned
+/// (None = it is): the active schedule must hash to `pin`, carry the signed event's `schedule_version` when given, and
+/// no schedule change may be pending or proposed (a pending schedule at H makes upstream's converter refuse the
+/// snapshot; a proposed one would change the committee before or after H).
+pub fn schedule_pin_problem(
+    live: &Value,
+    pin: &str,
+    schedule_version: Option<u64>,
+) -> Option<String> {
+    let active = match PinnedSchedule::from_active(&live["active"]) {
+        Ok(a) => a,
+        Err(e) => return Some(format!("the live active schedule cannot be hashed: {e}")),
+    };
+    let actual = match active.sha256_hex() {
+        Ok(h) => h,
+        Err(e) => return Some(e),
+    };
+    if !actual.eq_ignore_ascii_case(pin) {
+        return Some(format!(
+            "the live active schedule (v{}, {} producers) hashes to {actual}, not the published {pin} the signed event \
+             pins: the schedule changed since it was published",
+            active.version,
+            active.producers.len()
+        ));
+    }
+    if let Some(v) = schedule_version {
+        if u64::from(active.version) != v {
+            return Some(format!(
+                "the live active schedule is v{}, not the signed event's schedule_version {v}",
+                active.version
+            ));
+        }
+    }
+    for k in ["pending", "proposed"] {
+        let staged = &live[k];
+        if !staged.is_null()
+            && staged["producers"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty())
+        {
+            return Some(format!(
+                "a {k} schedule change is staged on the source (v{}): the snapshot of H would carry it and the \
+                 published pin would no longer hold",
+                staged["version"]
+            ));
+        }
+    }
+    None
+}
+
 /// 64 lowercase hex characters, or None.
 pub fn hex64(s: &str) -> Option<String> {
     let s = s.trim();
@@ -1318,6 +1490,92 @@ mod tests {
             let e = declaration_problem(&[r], &decl()).unwrap();
             assert!(e.contains(want), "{k}: {e}");
         }
+    }
+
+    /// Independently computed (outside this crate, from the packing rules in upstream `source_schedule.rs`): version
+    /// 814, alice (02 01..20), bob (03 ab*32), carol.p1 (02 11*32).
+    const SCHEDULE_VECTOR: &str =
+        "09db9cb2f699019086068f1ee5f378aedc4b12e230dde2d55dd1859a59a893d0";
+
+    fn vector_keys() -> [[u8; 33]; 3] {
+        let mut a = [0u8; 33];
+        a[0] = 2;
+        for (i, b) in a[1..].iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        let mut b = [0xabu8; 33];
+        b[0] = 3;
+        let mut c = [0x11u8; 33];
+        c[0] = 2;
+        [a, b, c]
+    }
+
+    #[test]
+    fn schedule_hash_matches_an_independent_vector() {
+        let [a, b, c] = vector_keys();
+        assert_eq!(
+            crate::upstream::name_to_u64("alice").unwrap(),
+            0x345c850000000000
+        );
+        assert_eq!(
+            crate::upstream::name_to_u64("carol.p1").unwrap(),
+            0x41af4882a1000000
+        );
+        let members = [
+            (crate::upstream::name_to_u64("alice").unwrap(), a),
+            (crate::upstream::name_to_u64("bob").unwrap(), b),
+            (crate::upstream::name_to_u64("carol.p1").unwrap(), c),
+        ];
+        assert_eq!(
+            hex::encode(pack_schedule_hash(814, &members)),
+            SCHEDULE_VECTOR
+        );
+        // The same schedule as Leap 5's get_producer_schedule prints it.
+        let entry = |n: &str, k: &[u8; 33]| {
+            json!({"producer_name": n, "authority": ["block_signing_authority_v0",
+                {"threshold": 1, "keys": [{"key": crate::keys::format_public_k1(k), "weight": 1}]}]})
+        };
+        let live = json!({"active": {"version": 814, "producers": [entry("alice", &a), entry("bob", &b), entry("carol.p1", &c)]},
+            "pending": null, "proposed": null});
+        let s = PinnedSchedule::from_active(&live["active"]).unwrap();
+        assert_eq!(s.sha256_hex().unwrap(), SCHEDULE_VECTOR);
+        assert_eq!(
+            schedule_pin_problem(&live, &SCHEDULE_VECTOR.to_uppercase(), Some(814)),
+            None
+        );
+        // Order, version, members and keys are all covered.
+        let mut swapped = live.clone();
+        swapped["active"]["producers"] =
+            json!([entry("bob", &b), entry("alice", &a), entry("carol.p1", &c)]);
+        assert!(schedule_pin_problem(&swapped, SCHEDULE_VECTOR, None)
+            .unwrap()
+            .contains("hashes to"));
+        let mut newer = live.clone();
+        newer["active"]["version"] = json!(815);
+        assert!(schedule_pin_problem(&newer, SCHEDULE_VECTOR, None)
+            .unwrap()
+            .contains("hashes to"));
+        assert!(schedule_pin_problem(&live, SCHEDULE_VECTOR, Some(813))
+            .unwrap()
+            .contains("schedule_version 813"));
+        let mut pending = live.clone();
+        pending["pending"] = json!({"version": 815, "producers": [entry("alice", &a)]});
+        assert!(schedule_pin_problem(&pending, SCHEDULE_VECTOR, None)
+            .unwrap()
+            .contains("pending"));
+        let mut proposed = live.clone();
+        proposed["proposed"] = json!({"version": 815, "producers": [entry("alice", &a)]});
+        assert!(schedule_pin_problem(&proposed, SCHEDULE_VECTOR, None)
+            .unwrap()
+            .contains("proposed"));
+        // Multi-key or weighted authorities are refused, as upstream's converter refuses them.
+        let mut multi = live.clone();
+        multi["active"]["producers"][0]["authority"][1]["keys"] = json!([
+            {"key": crate::keys::format_public_k1(&a), "weight": 1},
+            {"key": crate::keys::format_public_k1(&b), "weight": 1}]);
+        assert!(schedule_pin_problem(&multi, SCHEDULE_VECTOR, None)
+            .unwrap()
+            .contains("single K1 key"));
     }
 
     #[test]

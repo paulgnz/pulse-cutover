@@ -1706,6 +1706,28 @@ fn drive<O: ChainOps>(
     )?;
     log.publish(json!({"export_container": container_name, "export_container_gone": false}))?;
     let chain_id = ops.source_info()?.chain_id;
+    // The halt ceremony's converter needs the published schedule hash with --leap-snapshot. The drill uses the signed
+    // event's (a derived config), or, before the event, the hash of this node's live active schedule: the conversion
+    // then also checks that the snapshot's committee is the schedule this node sees.
+    let halt_pin = match cfg.halt_ceremony.as_ref() {
+        None => None,
+        Some(hc) => {
+            let live = match hc.schedule_sha256 {
+                Some(_) => None,
+                None => Some(
+                    ops.source_producer_schedule()?
+                        .ok_or("the source did not answer get_producer_schedule")?,
+                ),
+            };
+            let (pin, from) = drill_schedule_pin(hc, live.as_ref())?;
+            log.record(
+                ops.now_ms(),
+                "halt_schedule_pin",
+                json!({"schedule_sha256": pin, "from": from}),
+            )?;
+            Some(pin)
+        }
+    };
     let mut blobs: Vec<Value> = vec![];
     let conv_started = ops.now_ms();
     let res = upstream::run_pipeline_exec(
@@ -1717,8 +1739,9 @@ fn drive<O: ChainOps>(
         h,
         &id_h,
         &chain_id,
-        // The halt ceremony's converter refuses a checkpoint without the Leap snapshot: rehearse the same invocation.
-        cfg.halt_ceremony.is_some(),
+        // The halt ceremony's converter refuses a checkpoint without the Leap snapshot and the published schedule
+        // hash: rehearse the same invocation.
+        halt_pin.as_deref(),
         |v| blobs.push(v),
         |_| cancel.exists(),
     );
@@ -2502,4 +2525,25 @@ fn tools_view(t: &Value) -> Value {
     } else {
         Value::Object(out)
     }
+}
+
+/// The published schedule hash a halt ceremony drill converts with: the signed event's (a derived config), or, before
+/// the event, the hash of this node's live active schedule (`live`: a `get_producer_schedule` answer).
+pub fn drill_schedule_pin(
+    hc: &crate::config::HaltCeremony,
+    live: Option<&Value>,
+) -> Result<(String, &'static str), String> {
+    if let Some(p) = &hc.schedule_sha256 {
+        return Ok((
+            p.to_lowercase(),
+            "halt_ceremony.schedule_sha256 (the signed event)",
+        ));
+    }
+    let live = live.ok_or("no signed schedule_sha256 and no live schedule to hash")?;
+    let pin =
+        crate::halt::PinnedSchedule::from_active(&live["active"]).and_then(|s| s.sha256_hex())?;
+    Ok((
+        pin,
+        "this node's live active schedule (no signed event yet)",
+    ))
 }

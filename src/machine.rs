@@ -2386,6 +2386,19 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                         .into(),
                 );
             }
+            // The published schedule pin, checked early (at ARM, long before the freeze) and again right before the
+            // freeze: this node's live active schedule must still hash to it.
+            match hc.schedule_sha256.as_deref() {
+                None => problems.push(
+                    "halt_ceremony.schedule_sha256 is not set (the published schedule hash comes from the signed event)"
+                        .into(),
+                ),
+                Some(pin) => {
+                    if let Some(why) = self.halt_schedule_problem(pin, hc.schedule_version) {
+                        problems.push(format!("halt ceremony schedule pin: {why}"));
+                    }
+                }
+            }
         }
         // Rehearsal overrides are refused at config load for a configured mainnet chain_id; a
         // config that leaves chain_id to discovery is caught here, before anything freezes.
@@ -5441,6 +5454,25 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         let Some(hc) = self.cfg.halt_ceremony.clone() else {
             return Ok(true);
         };
+        // The published schedule pin, again, right before the freeze: a schedule change since the event aborts here,
+        // with nothing frozen, rather than in the converter after it.
+        let pin = hc.schedule_sha256.clone().unwrap_or_default();
+        if let Some(why) = self.halt_schedule_problem(&pin, hc.schedule_version) {
+            self.abort(
+                "halt ceremony: the source's active schedule is not the published one the signed event pins; nothing \
+                 was frozen",
+                json!({"problem": why, "schedule_sha256": hc.schedule_sha256,
+                       "fix": "the schedule changed after the pin was published: publish the new schedule's hash \
+                               (xpr_snapshot_schedule on a current snapshot), then a new init and declaration, a new \
+                               migration genesis pin and a new signed event with a new H"}),
+            )?;
+            return Ok(false);
+        }
+        self.journal.evidence(
+            State::Armed,
+            json!({"halt_schedule_check": {"schedule_sha256": pin, "schedule_version": hc.schedule_version,
+                "note": "the live active schedule hashes to the published pin, nothing staged"}}),
+        )?;
         let Some(contract) = hc.ceremony_contract else {
             self.journal.evidence(
                 State::Armed,
@@ -5568,6 +5600,26 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             json!({"cut_height": cut, "audited": audited}),
         )?;
         Ok(false)
+    }
+
+    /// The halt ceremony's schedule pin against this node's live schedule (`get_producer_schedule`, read up to three
+    /// times): None = the active schedule still hashes to `pin` (and carries `schedule_version`), nothing is staged.
+    /// Unknown is never yes.
+    fn halt_schedule_problem(&self, pin: &str, schedule_version: Option<u64>) -> Option<String> {
+        let mut last = String::new();
+        for attempt in 0..3 {
+            match self.ops.source_producer_schedule() {
+                Ok(Some(live)) => {
+                    return crate::halt::schedule_pin_problem(&live, pin, schedule_version)
+                }
+                Ok(None) => last = "the source did not answer get_producer_schedule".into(),
+                Err(e) => last = format!("get_producer_schedule failed: {e}"),
+            }
+            if attempt < 2 {
+                self.ops.sleep_ms(1000);
+            }
+        }
+        Some(format!("{last} (unknown is never yes)"))
     }
 
     /// The halt ceremony, FROZEN, after the H snapshot landed. This agent never pauses the producer here: the producer's
@@ -6016,6 +6068,18 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         // The halt ceremony: the pause is the voter's (adopted, never re-paused by this agent), but the admission lock is
         // this ceremony's own and is re-asserted the same way.
         let halt_on = self.cfg.halt_ceremony.is_some();
+        // The halt ceremony converts with the published schedule pin; without it the converter would refuse anyway.
+        let halt_pin = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .and_then(|hc| hc.schedule_sha256.clone());
+        if halt_on && halt_pin.is_none() {
+            return Ok(Err((
+                "halt ceremony: no published schedule hash (halt_ceremony.schedule_sha256) to convert with".into(),
+                json!({"fix": "it comes from the signed event (coord.mjs event --schedule-sha256)"}),
+            )));
+        }
         let halt_lock = halt_on
             && stage == State::Snapshotted
             && !self.joining
@@ -6046,7 +6110,7 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 cut_height,
                 &cut_block_id,
                 &chain_id,
-                halt_on,
+                halt_pin.as_deref(),
                 |evidence| {
                     let _ = journal.borrow_mut().evidence(stage, evidence);
                 },
@@ -6194,7 +6258,10 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 cut_height,
                 &cut_block_id,
                 &chain_id,
-                self.cfg.halt_ceremony.is_some(),
+                self.cfg
+                    .halt_ceremony
+                    .as_ref()
+                    .and_then(|hc| hc.schedule_sha256.as_deref()),
             ) {
                 Ok(a) => {
                     boot = json!({
@@ -6851,6 +6918,42 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             &template,
             &[("genesis".into(), genesis.display().to_string())],
         );
+        // The successor id is only compared once the genesis carries both pins (the published schedule hash is part of
+        // the ceremony chain id upstream computes; a genesis without it would yield another id, and is refused there).
+        let pins = std::fs::read_to_string(genesis)
+            .map_err(|e| format!("read {}: {e}", genesis.display()))
+            .and_then(|t| {
+                serde_json::from_str::<serde_json::Value>(&t)
+                    .map_err(|e| format!("{} is not JSON: {e}", genesis.display()))
+            });
+        let want_schedule = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .and_then(|hc| hc.schedule_sha256.clone())
+            .unwrap_or_default();
+        let want_checkpoint = self.checkpoint_sha256.clone().unwrap_or_default();
+        let pinned = |g: &serde_json::Value, k: &str, want: &str| {
+            !want.is_empty() && g[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case(want))
+        };
+        match pins {
+            Ok(g)
+                if pinned(&g, "migration_schedule_sha256", &want_schedule)
+                    && pinned(&g, "migration_checkpoint_sha256", &want_checkpoint) => {}
+            Ok(g) => {
+                return Ok(Err((
+                    cmd,
+                    format!(
+                        "the migration genesis {} does not carry this ceremony's pins (migration_schedule_sha256 {} \
+                         want {want_schedule}; migration_checkpoint_sha256 {} want {want_checkpoint})",
+                        genesis.display(),
+                        g["migration_schedule_sha256"],
+                        g["migration_checkpoint_sha256"]
+                    ),
+                )))
+            }
+            Err(e) => return Ok(Err((cmd, e))),
+        }
         let r = self
             .halt_cmd(&cmd, self.hook_timeout_ms(), true)?
             .and_then(|out| {

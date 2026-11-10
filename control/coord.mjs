@@ -8,7 +8,7 @@
 //        [--roster bp1,bp2,…|producer:instance_id,…] [--quorum N] [--release-sha256 <hex>] [--snapshot-sha256 <hex>] [--metal-network-id N]
 //        [--early-abort yes]  (rc.31: agents stop early on a provably unreachable quorum; OFF unless signed on)
 //        [--target-chain-id <64 hex>]  (rc.33: the NEW chain_id the target must have; required for XPR mainnet)
-//        [--stop-height P --declaration-digest <64 hex> --schedule-version N]  (the upstream halt ceremony;
+//        [--stop-height P --declaration-digest <64 hex> --schedule-version N --schedule-sha256 <64 hex>]  (the upstream halt ceremony;
 //         for agents with [halt_ceremony] only)
 //        [--producer-gate yes --source-rpc <nodeos /v1 base> [--standby a,b,…] [--cover name:member,…] [--min-agent-version V]]
 //        (rc.33: bind every producer that could produce before the pause — get_producer_schedule's active, pending and

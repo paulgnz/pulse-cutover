@@ -101,6 +101,14 @@ fn schedule_json() -> Value {
     json!({"version": 7, "producers": producers})
 }
 
+/// The published hash of that schedule (what `xpr_snapshot_schedule` prints and the signed event pins).
+fn schedule_pin() -> String {
+    halt::PinnedSchedule::from_active(&schedule_json())
+        .unwrap()
+        .sha256_hex()
+        .unwrap()
+}
+
 /// The ceremony contract row of this event (finalized).
 fn ceremony_row() -> Value {
     json!({"h": H, "source_chain_id": hex::encode(CHAIN_ID), "schedule_version": 7,
@@ -142,6 +150,11 @@ struct World {
     fork_above: Cell<u64>,
     /// What the voter writes to its out_file once restarted with a platform id (None: its own good confirmation).
     voter_writes: RefCell<Option<Value>>,
+    /// The source's get_producer_schedule answer (None: H's schedule active, nothing staged). The `Value` is set
+    /// when the test changes it.
+    live_schedule: RefCell<Option<Value>>,
+    /// From this head on, the source's schedule is `live_schedule` (0: from the start).
+    schedule_change_at: Cell<u64>,
     /// A SIGTERM arrives while this command runs.
     stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
@@ -194,6 +207,8 @@ impl World {
             reorg_after_audit: Cell::new(false),
             fork_above: Cell::new(0),
             voter_writes: RefCell::new(None),
+            live_schedule: RefCell::new(None),
+            schedule_change_at: Cell::new(0),
             stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
@@ -356,6 +371,15 @@ impl ChainOps for World {
     }
     fn producer_paused(&self) -> Result<bool, String> {
         Ok(self.paused.get())
+    }
+    fn source_producer_schedule(&self) -> Result<Option<Value>, String> {
+        let original = json!({"active": schedule_json(), "pending": null, "proposed": null});
+        if self.head.get() < self.schedule_change_at.get() {
+            return Ok(Some(original));
+        }
+        Ok(Some(
+            self.live_schedule.borrow().clone().unwrap_or(original),
+        ))
     }
     fn pause(&self) -> Result<(), String> {
         self.events.borrow_mut().push("pause".into());
@@ -563,7 +587,7 @@ fn stage_tools(dir: &Path) {
     // The successor id tool (upstream `xpr_halt_ceremony chain-id --genesis <file>`).
     write_script(
         &dir.join("fake-chain-id.sh"),
-        &format!("#!/bin/sh\nset -e\ngrep -q migration_checkpoint_sha256 \"$1\"\necho 'successor chain id:'\necho {SUCCESSOR}\n"),
+        &format!("#!/bin/sh\nset -e\ngrep -q migration_checkpoint_sha256 \"$1\"\ngrep -q migration_schedule_sha256 \"$1\"\necho 'successor chain id:'\necho {SUCCESSOR}\n"),
     );
     // The voter check: the config the agent wrote carries the expected values (fails while voter-check-fails exists).
     write_script(
@@ -685,6 +709,7 @@ pause_timeout_secs = 120
 ceremony_contract = "cutover"
 declaration_digest = "{DECL_DIGEST}"
 schedule_version = 7
+schedule_sha256 = "{pin}"
 quiescence_min_ms = 50
 successor_id_cmd = "sh {d}/fake-chain-id.sh {{genesis}}"
 declaration_window_blocks = 100
@@ -705,6 +730,7 @@ manifest_cmds = [
 {halt_extra}
 "#,
         d = dir.display(),
+        pin = schedule_pin(),
     );
     let path = dir.join("ceremony.toml");
     std::fs::write(&path, text).unwrap();
@@ -876,13 +902,28 @@ fn halt_goes_live_on_the_voters_pause_without_ever_pausing_itself() {
     assert_eq!(snap["data"]["halt_stop_height"], P);
     assert_eq!(snap["data"]["burnoff_transactions"], 0);
 
-    // The import read the cut snapshot.
+    // The import read the cut snapshot, held to the published schedule hash.
     let args = std::fs::read_to_string(dir.path().join("import-args.txt")).unwrap();
     let snap_file = format!("snapshot-{}.bin", w.block_id(H));
     assert!(
-        args.contains("--leap-snapshot") && args.trim_end().ends_with(&snap_file),
+        args.contains(&format!(
+            "--leap-snapshot {}",
+            dir.path().join("snapshots").join(&snap_file).display()
+        )) && args
+            .trim_end()
+            .ends_with(&format!("--schedule-sha256 {}", schedule_pin())),
         "{args}"
     );
+    // The migration genesis pins the published schedule hash (and the checkpoint) before the successor id is taken.
+    let genesis: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            dir.path()
+                .join(format!("upstream-work/migration-genesis-{H}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(genesis["migration_schedule_sha256"], json!(schedule_pin()));
 
     // The chain config pins this node's own checkpoint.
     let own = sha256_hex(CHECKPOINT_BYTES);
@@ -2347,4 +2388,93 @@ fn halt_the_voter_signature_must_be_this_nodes_own_full_confirmation() {
     assert_eq!(expect["pause_block_id"], json!(w.block_id(P)));
     assert_eq!(expect["new_chain_id"], json!(SUCCESSOR));
     assert_eq!(expect["producer"], json!("bp1"));
+}
+
+/// The source's schedule after a change: bp4's key rotated (same names, same version count) as a new version 8.
+fn changed_schedule() -> Value {
+    let mut active = schedule_json();
+    active["version"] = json!(8);
+    active["producers"][3]["authority"][1]["keys"][0]["key"] = json!(producer_key("bp9"));
+    json!({"active": active, "pending": null, "proposed": null})
+}
+
+#[test]
+fn halt_a_schedule_changed_before_arm_aborts_with_nothing_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    *w.live_schedule.borrow_mut() = Some(changed_schedule());
+    let e = run(&cfg, &w).unwrap_err();
+    assert!(
+        e.contains("preflight failed")
+            && e.contains("halt ceremony schedule pin")
+            && e.contains("not the published"),
+        "{e}"
+    );
+    assert!(transition(&cfg, "FROZEN").is_none());
+    assert!(w.lock_log.borrow().is_empty(), "never locked");
+    assert!(!w.hooks.borrow().contains(&"freeze-writes".to_string()));
+}
+
+#[test]
+fn halt_a_schedule_changed_after_arm_aborts_right_before_the_freeze() {
+    for (what, live) in [
+        ("a new active schedule", changed_schedule()),
+        (
+            "a staged pending schedule",
+            json!({"active": schedule_json(), "pending": {"version": 8, "producers": schedule_json()["producers"]},
+                "proposed": null}),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        stage_tools(dir.path());
+        let cfg = config(dir.path(), "");
+        let w = World::new(dir.path());
+        // ARM sees the published schedule; it changes a few blocks later, before H - freeze_lead_blocks.
+        w.schedule_change_at.set(70);
+        *w.live_schedule.borrow_mut() = Some(live);
+        assert_eq!(run(&cfg, &w), Ok(State::Aborted), "{what}");
+        let journal = std::fs::read_to_string(&cfg.journal_path).unwrap();
+        assert!(journal.contains("ARMED"), "{what}: armed first");
+        let reason = entries(&cfg)
+            .into_iter()
+            .filter(|v| v["kind"] == "error")
+            .map(|v| v["data"].clone())
+            .next_back()
+            .unwrap();
+        assert!(
+            reason["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not the published one")
+                || reason.to_string().contains("not the published one"),
+            "{what}: {reason}"
+        );
+        assert!(
+            reason.to_string().contains("a new signed event"),
+            "{what}: the recovery is named"
+        );
+        assert!(transition(&cfg, "FROZEN").is_none(), "{what}");
+        assert!(w.lock_log.borrow().is_empty(), "{what}: never locked");
+        assert_eq!(w.hooks.borrow().clone(), ["stop-voter"], "{what}");
+    }
+}
+
+#[test]
+fn halt_the_drill_converts_with_the_signed_pin_or_before_the_event_the_live_schedule_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let mut hc = cfg.halt_ceremony.clone().unwrap();
+    let live = json!({"active": schedule_json()});
+    hc.schedule_sha256 = Some("AB".repeat(32));
+    let (pin, from) = pulse_cutover::drill::drill_schedule_pin(&hc, Some(&live)).unwrap();
+    assert_eq!(pin, "ab".repeat(32), "the signed pin wins");
+    assert!(from.contains("signed event"));
+    hc.schedule_sha256 = None;
+    let (pin, from) = pulse_cutover::drill::drill_schedule_pin(&hc, Some(&live)).unwrap();
+    assert_eq!(pin, schedule_pin());
+    assert!(from.contains("live active schedule"));
+    assert!(pulse_cutover::drill::drill_schedule_pin(&hc, None).is_err());
 }

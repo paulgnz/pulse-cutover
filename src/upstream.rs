@@ -379,7 +379,8 @@ fn tool_step<O: ChainOps>(
 /// (stage-2 run 3: an abort posted at SNAPSHOTTED was otherwise honoured only after VERIFIED).
 /// Idempotent on resume: a completed export (manifest.env + chain_state_history.log present) is
 /// re-used; import, compare and fingerprint re-run into fresh arena directories every time.
-/// `leap_snapshot` (the halt ceremony): the import also reads the cut snapshot (`--leap-snapshot`).
+/// `halt_schedule_pin` (the halt ceremony): the import also reads the cut snapshot (`--leap-snapshot`) and is held to
+/// the published schedule hash (`--schedule-sha256`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline<O: ChainOps>(
     up: &Upstream,
@@ -389,7 +390,7 @@ pub fn run_pipeline<O: ChainOps>(
     cut_height: u64,
     cut_block_id: &str,
     chain_id: &str,
-    leap_snapshot: bool,
+    halt_schedule_pin: Option<&str>,
     progress: impl FnMut(Value),
     abort: impl FnMut(bool) -> bool,
 ) -> Result<UpstreamOutcome, PipelineError> {
@@ -402,24 +403,26 @@ pub fn run_pipeline<O: ChainOps>(
         cut_height,
         cut_block_id,
         chain_id,
-        leap_snapshot,
+        halt_schedule_pin,
         progress,
         abort,
     )
 }
 
 /// `xpr_import_check <chain_state_history.log> <arena-dir> <checkpoint> <deferred-transactions.json>` (the v2 sidecar,
-/// which upstream requires for any checkpoint), and with the halt ceremony `--leap-snapshot <cut snapshot>` appended:
-/// the converter then reads H's producer schedule from the Leap snapshot's block state and writes it into the
-/// checkpoint, so the checkpoint hash binds the committee. Upstream's halt ceremony refuses to boot from a checkpoint
-/// converted without it. Without the halt ceremony the vector is exactly what the pipeline always ran.
+/// which upstream requires for any checkpoint), and with the halt ceremony `--leap-snapshot <cut snapshot>
+/// --schedule-sha256 <published hash>` appended: the converter then reads H's producer schedule from the Leap
+/// snapshot's block state, refuses it unless it hashes to the published value, and writes it into the checkpoint, so the
+/// checkpoint hash binds the committee. Upstream's halt ceremony refuses to boot from a checkpoint converted without
+/// them (and its converter refuses `--leap-snapshot` without `--schedule-sha256`). Without the halt ceremony the vector
+/// is exactly what the pipeline always ran.
 pub fn import_argv(
     up: &Upstream,
     ship_log: &Path,
     arena: &Path,
     checkpoint: &Path,
     sidecar: &Path,
-    leap_snapshot: Option<&Path>,
+    leap_snapshot: Option<(&Path, &str)>,
 ) -> Vec<String> {
     let mut argv: Vec<String> = [
         up.import_bin.display().to_string(),
@@ -429,9 +432,11 @@ pub fn import_argv(
         sidecar.display().to_string(),
     ]
     .into();
-    if let Some(snapshot) = leap_snapshot {
+    if let Some((snapshot, schedule_sha256)) = leap_snapshot {
         argv.push("--leap-snapshot".into());
         argv.push(snapshot.display().to_string());
+        argv.push("--schedule-sha256".into());
+        argv.push(schedule_sha256.to_lowercase());
     }
     argv
 }
@@ -447,7 +452,7 @@ pub fn run_pipeline_exec<O: ChainOps>(
     cut_height: u64,
     cut_block_id: &str,
     chain_id: &str,
-    leap_snapshot: bool,
+    halt_schedule_pin: Option<&str>,
     mut progress: impl FnMut(Value),
     mut abort: impl FnMut(bool) -> bool,
 ) -> Result<UpstreamOutcome, PipelineError> {
@@ -559,7 +564,7 @@ pub fn run_pipeline_exec<O: ChainOps>(
         &arena_import,
         &checkpoint_path,
         &sidecar,
-        leap_snapshot.then_some(snapshot),
+        halt_schedule_pin.map(|pin| (snapshot, pin)),
     );
     let import_out = tool_step(ops, exec, &import_argv, "import", &mut abort)?
         .map_err(|e| format!("xpr_import_check failed: {e}"))?;
@@ -1600,9 +1605,11 @@ fn write_json(path: &Path, v: &Value, private: bool) -> Result<String, String> {
 /// `migration_checkpoint` + `migration_manifest`). `source_block` is nodeos `get_block` JSON
 /// for the cut; its packed id must equal `cut_block_id`.
 ///
-/// `local_checkpoint_pin` (the halt ceremony): the chain config also carries `migration_local_checkpoint_sha256` = this
-/// node's OWN conversion's checkpoint sha256. Upstream's restore gate refuses a migration boot unless that value equals
-/// the genesis pin and the manifest's checkpoint hash, so a validator never boots from a checkpoint it only received.
+/// `halt_schedule_pin` (the halt ceremony): the chain config also carries `migration_local_checkpoint_sha256` = this
+/// node's OWN conversion's checkpoint sha256 (upstream's restore gate refuses a migration boot unless that value equals
+/// the genesis pin and the manifest's checkpoint hash, so a validator never boots from a checkpoint it only received),
+/// and the genesis carries `migration_schedule_sha256` = the published schedule hash (part of the ceremony chain id the
+/// confirmations bind; upstream refuses a migration genesis without it).
 pub fn build_boot_artifacts(
     up: &Upstream,
     outcome: &UpstreamOutcome,
@@ -1610,7 +1617,7 @@ pub fn build_boot_artifacts(
     cut_height: u64,
     cut_block_id: &str,
     chain_id: &str,
-    local_checkpoint_pin: bool,
+    halt_schedule_pin: Option<&str>,
 ) -> Result<BootArtifacts, String> {
     let packed = pack_signed_block(source_block)
         .map_err(|e| format!("cannot pack the source cut block: {e}"))?;
@@ -1658,6 +1665,12 @@ pub fn build_boot_artifacts(
         "migration_checkpoint_sha256".into(),
         json!(outcome.checkpoint_sha256),
     );
+    if let Some(pin) = halt_schedule_pin {
+        let pin = crate::halt::hex64(pin).ok_or_else(|| {
+            format!("the published schedule hash {pin:?} is not 64 hex characters")
+        })?;
+        genesis.insert("migration_schedule_sha256".into(), json!(pin));
+    }
     let genesis = Value::Object(genesis);
     if crate::secrets::has_private_key(&genesis) {
         return Err(format!(
@@ -1680,7 +1693,7 @@ pub fn build_boot_artifacts(
         "migration_manifest".into(),
         json!(manifest_path.display().to_string()),
     );
-    if local_checkpoint_pin {
+    if halt_schedule_pin.is_some() {
         cc.insert(
             "migration_local_checkpoint_sha256".into(),
             json!(outcome.checkpoint_sha256),
@@ -1857,14 +1870,24 @@ mod tests {
             "'/bin/xpr_import_check' '/w/export-120/chain_state_history.log' '/w/arena-import-120' \
              '/w/checkpoint-120.bin' '/w/export-120/deferred-transactions.json'"
         );
-        // With it: the cut snapshot, as the flag-and-value pair xpr_import_check takes anywhere on its command line.
-        let halt = import_argv(&up, log, arena, ckpt, side, Some(snap));
-        assert_eq!(halt.len(), 7);
+        // With it: the cut snapshot and the published schedule hash, as the flag-and-value pairs xpr_import_check takes
+        // anywhere on its command line (it refuses --leap-snapshot without --schedule-sha256).
+        let pin = "AB".repeat(32);
+        let halt = import_argv(&up, log, arena, ckpt, side, Some((snap, &pin)));
+        assert_eq!(halt.len(), 9);
         assert_eq!(
             &halt[..5],
             &import_argv(&up, log, arena, ckpt, side, None)[..]
         );
-        assert_eq!(&halt[5..], ["--leap-snapshot", "/snap/snapshot-abc.bin"]);
+        assert_eq!(
+            &halt[5..],
+            [
+                "--leap-snapshot",
+                "/snap/snapshot-abc.bin",
+                "--schedule-sha256",
+                &"ab".repeat(32)
+            ]
+        );
     }
 
     #[test]

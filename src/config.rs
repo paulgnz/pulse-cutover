@@ -739,6 +739,13 @@ pub struct HaltCeremony {
     /// `run` when `ceremony_contract` is set (the contract row must carry it).
     #[serde(default)]
     pub schedule_version: Option<u64>,
+    /// The published hash of the source's active producer schedule (64 hex; upstream `pack_schedule_hash`, what
+    /// `xpr_snapshot_schedule <snapshot>` prints), from the SIGNED event's `schedule_sha256`. Every host pins the same
+    /// value before H: the agent checks its node's live active schedule against it at ARM and again right before the
+    /// freeze (a changed schedule aborts with nothing frozen), passes it to the converter (`--schedule-sha256`) and
+    /// writes it into the migration genesis (`migration_schedule_sha256`). `run` refuses none.
+    #[serde(default)]
+    pub schedule_sha256: Option<String>,
     /// P − H must be at least this many blocks (and at most 4096, the upstream gate's limit). Set it from the measured
     /// finality lag: P − H >= 2 × (head − LIB) + 12, or the snapshot of H never finalizes. Default 12.
     #[serde(default = "default_min_stop_window")]
@@ -1475,6 +1482,13 @@ impl Config {
                 ));
             }
         }
+        if let Some(d) = &hc.schedule_sha256 {
+            if crate::halt::hex64(d).is_none() {
+                return Err(format!(
+                    "halt_ceremony.schedule_sha256 {d:?} is not 64 hex characters"
+                ));
+            }
+        }
         if hc.voter_restart_cmd.is_some() && hc.voter_config.is_none() {
             return Err("halt_ceremony.voter_restart_cmd needs halt_ceremony.voter_config".into());
         }
@@ -1556,6 +1570,7 @@ impl Config {
                 "stop_height": hc.stop_height,
                 "declaration_digest": hc.declaration_digest.as_ref().map(|d| d.to_lowercase()),
                 "schedule_version": hc.schedule_version,
+                "schedule_sha256": hc.schedule_sha256.as_ref().map(|d| d.to_lowercase()),
                 "ceremony_contract": hc.ceremony_contract,
                 "committee_size": hc.committee_size,
             }),
@@ -1917,6 +1932,10 @@ impl Config {
             }
             if hc.ceremony_contract.is_some() && hc.schedule_version.is_none() {
                 return Err("halt_ceremony.schedule_version is not set: it comes from the signed event (`pulse-cutover await`; coord.mjs event --schedule-version)"
+                    .into());
+            }
+            if hc.schedule_sha256.is_none() {
+                return Err("halt_ceremony.schedule_sha256 is not set: the published schedule hash comes from the signed event (`pulse-cutover await`; coord.mjs event --schedule-sha256)"
                     .into());
             }
         }
