@@ -63,6 +63,31 @@ upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. W
   script is timezone-independent and checks genesis readability and the known defect; `cutover.sh abort` names both
   force flags after chain creation; docs: a provisioning checklist, the `init` procedure, coordination setup and
   untested starting values.
+- From a fourth review: a rollback journals its intent (`rollback_requested`) before it stops the voter, so a crash
+  after the stop replays as a pending rollback (`run` refuses; the intent can no longer be cancelled); a failed
+  `voter_stop_cmd` or `voter_stopped_cmd` blocks the operator rollback with nothing else changed (the lock stays held,
+  never `rollback_done`) and tells the operator to stop the voter by hand, and records the agent's own pre-freeze abort
+  as an incomplete rollback; after the second voter feed the voter's `out_file` must match every field of this node's
+  journaled expectations (H, P, both block ids, declaration digest, successor id, platform id, checkpoint;
+  `halt_voter_signature_expect`) and carry a signature of the voter's own producer that verifies against the frozen
+  schedule, so a stale file or one without a signature is refused; the stop height is validated before P − H is
+  computed (H = 120, P = 119 with `confirmation_lag_blocks` set panicked in debug builds), P must fit a u32,
+  `committee_size` is bounded to 1..=1024, and the declaration window is never clamped.
+- The agent's own emptiness audit reads the head after the voter's pause is confirmed and quiescent and covers H+1
+  through that head; its block ids are journaled (`halt_window_audit`) and compared again after the conversion and
+  before VERIFIED: if the head or any id changed (a block that arrived late, a reorg above P that keeps P's id) the
+  range is audited again (`halt_window_changed`), and a transaction there strands with the lock held.
+- Adopts the upstream halt ceremony at b0663ba (was 7a8be9e): the signed event carries the published schedule hash
+  (`coord.mjs event --schedule-sha256`, `schedule_sha256`, upstream `pack_schedule_hash`, printed by
+  `xpr_snapshot_schedule`), required with P and bound into the authenticated event record; `await` (before accepting),
+  ARM and the step right before the freeze check that the node's live active schedule still hashes to it with nothing
+  pending or proposed, and abort with nothing frozen otherwise; the import gets `--schedule-sha256` next to
+  `--leap-snapshot` (halt mode only; the drill uses the signed value or, before the event, the hash of the live
+  schedule); the migration genesis carries `migration_schedule_sha256`, and `successor_id_cmd` runs only once the
+  genesis carries both pins. Docs: the upstream commit, `init` requiring the contract's own authority,
+  `--print-digest` after finalization, the recovery when the schedule changes after publication, and the known upstream
+  defects (the voter's paused check on Leap 5.0.3 at three sites; its window scan's head read and missing rescan after a
+  reorg above P). A journal armed by an earlier build of this mode has another halt binding and is refused.
 - Not implemented: a network coordinator source for confirmations, `join` in this mode. Not run against live nodes or
   the real upstream tools yet.
 
