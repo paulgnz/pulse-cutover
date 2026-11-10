@@ -151,6 +151,8 @@ struct World {
     /// Once the journal contains `.0`: the blocks above `.1` are replaced by a fork of the same height (the head keeps
     /// its height, its id changes), with a transaction in block `.2` when given.
     reorg_at: RefCell<Option<(&'static str, u64, Option<u64>)>>,
+    /// get_block for this height answers without `transactions` and `transaction_mroot` (0 = never).
+    bare_block_at: Cell<u64>,
     /// What the voter writes to its out_file once restarted with a platform id (None: its own good confirmation).
     voter_writes: RefCell<Option<Value>>,
     /// The source's get_producer_schedule answer (None: H's schedule active, nothing staged). The `Value` is set
@@ -212,6 +214,7 @@ impl World {
             reorg_after_audit: Cell::new(false),
             fork_above: Cell::new(0),
             reorg_at: RefCell::new(None),
+            bare_block_at: Cell::new(0),
             voter_writes: RefCell::new(None),
             live_schedule: RefCell::new(None),
             schedule_change_at: Cell::new(0),
@@ -384,7 +387,13 @@ impl ChainOps for World {
         if block_num == H {
             return Ok(fixture_block(block_num));
         }
-        halt::PairSource::block(self, block_num)
+        let mut b = halt::PairSource::block(self, block_num)?;
+        if block_num == self.bare_block_at.get() {
+            let o = b.as_object_mut().unwrap();
+            o.remove("transactions");
+            o.remove("transaction_mroot");
+        }
+        Ok(b)
     }
     fn source_producer(&self, producer: &str) -> Result<Option<Value>, String> {
         Ok((producer == "bp1").then(|| {
@@ -2719,4 +2728,24 @@ fn halt_an_empty_same_height_reorg_above_p_is_audited_again_and_goes_live() {
     let last = audits.last().unwrap();
     assert_eq!(last["head_id"], json!(w.block_id(P + 3)), "the new branch");
     assert_eq!(last["p_block_id"], json!(w.block_id(P)), "P kept");
+}
+
+#[test]
+fn halt_a_block_answer_that_cannot_prove_it_is_empty_strands() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    w.capture_on.set(false);
+    w.bare_block_at.set(H + 3);
+    run_to_stop(&cfg, &w);
+    let st = transition(&cfg, "STRANDED").unwrap();
+    assert!(
+        st["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be proven empty"),
+        "{st}"
+    );
+    assert!(transition(&cfg, "VERIFIED").is_none());
 }

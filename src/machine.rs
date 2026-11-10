@@ -5678,14 +5678,22 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     broken = Some(json!({"block": n, "expected": expect, "read": id}));
                     break;
                 }
-                let txs = b["transactions"]
-                    .as_array()
-                    .map(|t| t.len() as u64)
-                    .unwrap_or(0);
-                let txs = if txs == 0 && !crate::halt::block_is_empty(&b) {
-                    1
+                // Fail closed: an answer without its transactions list and merkle root cannot prove the block empty.
+                let (Some(list), Some(_)) = (
+                    b["transactions"].as_array(),
+                    b["transaction_mroot"].as_str(),
+                ) else {
+                    return Ok(Err((
+                        "burn-off audit: a post-cut block cannot be proven empty (its get_block answer has no \
+                         transactions list or transaction_mroot)"
+                            .into(),
+                        json!({"block": n, "cut_height": cut}),
+                    )));
+                };
+                let txs = if crate::halt::block_is_empty(&b) {
+                    0
                 } else {
-                    txs
+                    (list.len() as u64).max(1)
                 };
                 fresh.push((n, id, txs));
                 expect = b["previous"].as_str().unwrap_or_default().to_lowercase();

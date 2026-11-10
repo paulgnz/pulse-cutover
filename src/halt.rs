@@ -633,16 +633,17 @@ fn block_id_at(b: &Value, n: u64, what: &str) -> Result<String, String> {
     }
 }
 
-/// A block carries no transaction: an empty `transactions` list and, when present, an all-zero `transaction_mroot`.
+/// A block carries no transaction: an empty `transactions` list AND an all-zero `transaction_mroot`, both present (Leap's
+/// `get_block` always prints both). Fails closed: an answer missing either cannot prove the block empty.
 pub fn block_is_empty(b: &Value) -> bool {
     let no_list = b
         .get("transactions")
         .and_then(|t| t.as_array())
-        .is_none_or(|a| a.is_empty());
+        .is_some_and(|a| a.is_empty());
     let zero_root = b
         .get("transaction_mroot")
         .and_then(|v| v.as_str())
-        .is_none_or(|r| r.bytes().all(|c| c == b'0'));
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c == b'0'));
     no_list && zero_root
 }
 
@@ -1484,6 +1485,24 @@ mod tests {
 
     fn id(n: u64, tag: &str) -> String {
         format!("{n:08x}{}", tag.repeat(56 / tag.len()))
+    }
+
+    #[test]
+    fn a_block_is_empty_only_when_it_proves_it() {
+        let zero = "0".repeat(64);
+        assert!(block_is_empty(
+            &json!({"transactions": [], "transaction_mroot": zero})
+        ));
+        assert!(!block_is_empty(
+            &json!({"transactions": [{}], "transaction_mroot": zero})
+        ));
+        assert!(!block_is_empty(
+            &json!({"transactions": [], "transaction_mroot": "ab".repeat(32)})
+        ));
+        // Fail closed: an answer without either field proves nothing.
+        assert!(!block_is_empty(&json!({"id": "x"})));
+        assert!(!block_is_empty(&json!({"transactions": []})));
+        assert!(!block_is_empty(&json!({"transaction_mroot": zero})));
     }
 
     #[test]
