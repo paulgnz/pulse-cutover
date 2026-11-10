@@ -1107,7 +1107,11 @@ pub fn run_ceremony_child(derived: &Path) -> Result<i32, String> {
 
 /// The halt ceremony, at `await`: an event whose published schedule hash this node's live active schedule does not
 /// match is refused (and re-checked on the next poll), long before anything irreversible. Unknown is never yes.
-fn await_schedule_check(a: &ureq::Agent, cfg: &Config, ev: &Value) -> Result<(), String> {
+pub(crate) fn await_schedule_check(
+    a: &ureq::Agent,
+    cfg: &Config,
+    ev: &Value,
+) -> Result<(), String> {
     let (Some(hc), Some(pin)) = (cfg.halt_ceremony.as_ref(), ev["schedule_sha256"].as_str()) else {
         return Ok(());
     };
@@ -1294,6 +1298,19 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                             note(&format!("REJECTED event {id}: {e}"), &mut last_note);
                         }
                     }
+                } else if let Err(e) = await_schedule_check(&a, cfg, &ev) {
+                    // An accepted halt event is held to its schedule pin on every poll: a schedule that changed since
+                    // withdraws the acceptance (no stale readiness); the next poll validates the event from scratch.
+                    accepted = None;
+                    write_state(
+                        cfg,
+                        &json!({"event_id": id, "accepted": false, "withdrawn": true, "reason": e}),
+                    );
+                    note(
+                        &format!("WITHDREW acceptance of event {id}: {e} (re-checked on every poll; a changed \
+                                  schedule needs a new pin and a new event)"),
+                        &mut last_note,
+                    );
                 }
             }
             Some(Err(e)) => note(&format!("ignoring event: {e}"), &mut last_note),
@@ -1709,6 +1726,72 @@ mod tests {
         // The authenticated mainnet binding carries P (null without the section).
         assert_eq!(mainnet_binding(&typed, "aa")["stop_height"], 1070);
         assert!(mainnet_binding(&plain, "aa")["stop_height"].is_null());
+    }
+
+    /// One-shot local HTTP server answering every request with `body` (a nodeos stand-in; no network).
+    fn serve_json(body: Value, requests: usize) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let b = body.to_string();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn halt_await_checks_the_live_schedule_against_the_pin_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::keys::format_public_k1(&[2u8; 33]);
+        let active = json!({"version": 7, "producers": [{"producer_name": "bpa",
+            "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}]}]});
+        let pin = crate::halt::PinnedSchedule::from_active(&active)
+            .unwrap()
+            .sha256_hex()
+            .unwrap();
+        let a = ureq::AgentBuilder::new().build();
+        let ev = json!({"stop_height": 1060, "schedule_version": 7, "schedule_sha256": pin});
+        let cfg_for = |url: &str, name: &str| {
+            let mut c = halt_event_cfg(dir.path(), name, HALT_SECTION);
+            c.source.rpc_url = url.to_string();
+            c
+        };
+        let same = cfg_for(
+            &serve_json(
+                json!({"active": active, "pending": null, "proposed": null}),
+                2,
+            ),
+            "a.toml",
+        );
+        assert_eq!(await_schedule_check(&a, &same, &ev), Ok(()));
+        assert_eq!(
+            await_schedule_check(&a, &same, &ev),
+            Ok(()),
+            "every poll asks again"
+        );
+        let mut changed = active.clone();
+        changed["version"] = json!(8);
+        let moved = cfg_for(
+            &serve_json(
+                json!({"active": changed, "pending": null, "proposed": null}),
+                1,
+            ),
+            "b.toml",
+        );
+        let e = await_schedule_check(&a, &moved, &ev).unwrap_err();
+        assert!(
+            e.contains("schedule pin") && e.contains("not the published"),
+            "{e}"
+        );
+        // Unknown is never yes.
+        let down = cfg_for("http://127.0.0.1:9", "c.toml");
+        assert!(await_schedule_check(&a, &down, &ev).is_err());
     }
 
     #[test]
