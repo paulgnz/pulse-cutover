@@ -2002,10 +2002,26 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             return Err(self.stranded_exit()?);
         }
         if self.rollback_pending {
-            return Err("refusing to run: a rollback (`pulse-cutover rollback`, or this agent's own abort) was started \
+            let refused = "refusing to run: a rollback (`pulse-cutover rollback`, or this agent's own abort) was started \
                  on this journal and did not finish (it recorded `rollback_requested` but never reached ABORTED). \
-                 The ceremony was going back, not carrying on: re-run `pulse-cutover rollback` to finish it."
-                .into());
+                 The ceremony was going back, not carrying on: re-run `pulse-cutover rollback` to finish it.";
+            // The halt ceremony past its freeze: nothing else holds the lock while the rollback is pending (a nodeos
+            // restart drops it). This run re-asserts it and holds it, as STRANDED does, until it is stopped; it never
+            // continues the ceremony.
+            if self.halt_froze() {
+                eprintln!("{refused} Meanwhile this run HOLDS the admission lock (re-asserted on every poll) until it is \
+                    stopped: stop the voter (by hand if voter_stop_cmd fails), stop this run (SIGTERM), then re-run \
+                    `pulse-cutover rollback` with the same flags.");
+                self.journal.evidence(
+                    self.state,
+                    json!({"halt_pending_rollback_hold": true,
+                        "note": "a rollback is pending on a halt ceremony past its freeze: the lock is held, the \
+                                 ceremony is not continued"}),
+                )?;
+                let stopped = self.halt_hold_lock().err().unwrap_or_default();
+                return Err(format!("{refused} {stopped}"));
+            }
+            return Err(refused.into());
         }
         // A previous agent that died mid-hook (or mid pipeline step) left that process group
         // running: stop it before this run does anything, or it would race the resumed step (e.g.

@@ -772,6 +772,10 @@ fn cmd_unhalt(args: &[String]) -> Result<(), String> {
     }
     journal.transition(back, data)?;
     println!("unhalted: journal returned to {back}");
+    if cfg.halt_ceremony.is_some() {
+        println!("halt ceremony: nothing holds the admission lock until an agent runs again (a nodeos restart drops it): \
+                  start `pulse-cutover run` with this config now; it re-asserts the lock before anything else");
+    }
     Ok(())
 }
 

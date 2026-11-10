@@ -2491,7 +2491,10 @@ fn halt_an_automatic_abort_journals_its_decision_before_stopping_the_voter() {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&cfg, &w)));
     assert!(crashed.is_err(), "the agent died");
     let (_, recovered) = Journal::open(&cfg.journal_path).unwrap();
-    assert!(recovered.rollback_pending, "replays as a pending rollback, not ARMED");
+    assert!(
+        recovered.rollback_pending,
+        "replays as a pending rollback, not ARMED"
+    );
     assert!(run(&cfg, &w).unwrap_err().contains("did not finish"));
     w.voter_stop.set(0);
     assert_eq!(rollback(&cfg, &w, false), Ok((State::Aborted, vec![])));
@@ -2511,6 +2514,46 @@ fn halt_an_automatic_abort_journals_its_decision_before_stopping_the_voter() {
     assert!(recovered.strand_intent, "replays as a strand to complete");
     w.voter_stop.set(0);
     run_to_stop(&cfg, &w);
-    assert_eq!(*w.whitelist.borrow(), sentinel(), "the strand holds the lock");
+    assert_eq!(
+        *w.whitelist.borrow(),
+        sentinel(),
+        "the strand holds the lock"
+    );
     assert_eq!(w.resumes.get(), 0);
+}
+
+#[test]
+fn halt_a_pending_rollback_after_the_freeze_still_has_its_lock_held_by_run() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let mut cfg = config(dir.path(), "");
+    cfg.halt_ceremony.as_mut().unwrap().pause_timeout_secs = 5;
+    let w = World::new(dir.path());
+    w.voter_on.set(false);
+    w.capture_on.set(false);
+    run_to_stop(&cfg, &w);
+    // The forced rollback cannot stop the voter: pending, nothing changed.
+    w.voter_stop.set(1);
+    let (state, failed) = rollback(&cfg, &w, true).unwrap();
+    assert_eq!(state, State::Stranded);
+    assert!(!failed.is_empty());
+    // A nodeos restart clears the whitelist (and any pause); nothing holds the lock.
+    w.whitelist.borrow_mut().clear();
+    w.paused.set(false);
+    let hooks = w.hooks.borrow().len();
+    let e = run(&cfg, &w).unwrap_err();
+    pulse_cutover::stop::clear_for_this_thread();
+    assert!(e.contains("did not finish"), "{e}");
+    assert!(
+        e.contains(pulse_cutover::stop::STOPPED),
+        "it held until stopped: {e}"
+    );
+    assert_eq!(
+        *w.whitelist.borrow(),
+        sentinel(),
+        "the refused run re-asserted the lock"
+    );
+    assert_eq!(w.hooks.borrow().len(), hooks, "and continued nothing");
+    assert_eq!(w.resumes.get(), 0);
+    assert!(journal_has(&cfg, "halt_pending_rollback_hold"));
 }
