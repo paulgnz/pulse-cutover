@@ -374,6 +374,10 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # capture_stable_polls = 10                      # halt-capture is complete once every pair is captured and reconciled,
                                                  # the producer reports paused and block P's id stayed the same this many
                                                  # polls (default 10)
+# capture_poll_ms = 100                          # halt-capture sleeps this long between passes that fetched nothing
+                                                 # (a pass that fetched pairs is followed at once). 1..=400: with one
+                                                 # producer LIB trails the head by ~1 block, so each header state is
+                                                 # served for ~500 ms only (default 100)
 # confirmations_dir = "/var/lib/pulse-cutover/halt-confirmations"   # REQUIRED. file drop: the producers' single-signature
                                                  # confirmation files (or one merged file). No network coordinator source
 # committee_size = 21                            # the size of the frozen schedule the declaration names (not the number of

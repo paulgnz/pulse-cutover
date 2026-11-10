@@ -860,6 +860,47 @@ impl CaptureWatch {
     }
 }
 
+/// The `halt-capture` loop: [`capture_tick`] passes until [`CaptureWatch`] says the capture is complete, then the
+/// completeness check. A pass that fetched pairs and is not done yet is followed AT ONCE by another one (catch-up: the
+/// head may have moved while it ran); otherwise the loop sleeps `poll_ms`. On a chain whose LIB trails the head by one
+/// block (a single producer), each header state is served for about one block interval (500 ms), so `poll_ms` must
+/// stay well under it (`halt_ceremony.capture_poll_ms`, default 100). `give_up` is asked before every sleep (Some(why)
+/// ends the loop with that error); `progress` sees every pass.
+#[allow(clippy::too_many_arguments)]
+pub fn run_capture(
+    src: &dyn PairSource,
+    dir: &Path,
+    h: u64,
+    p: u64,
+    poll_ms: u64,
+    stable_polls: u32,
+    sleep: &mut dyn FnMut(u64),
+    give_up: &mut dyn FnMut() -> Option<String>,
+    progress: &mut dyn FnMut(Result<&CaptureTick, &str>),
+) -> Result<CaptureReport, String> {
+    let mut watch = CaptureWatch::default();
+    loop {
+        let mut again = false;
+        match capture_tick(src, dir, h, p) {
+            Ok(t) => {
+                progress(Ok(&t));
+                if watch.observe(&t, src.producer_paused(), stable_polls) {
+                    return check_capture(dir, h, p);
+                }
+                again = t.fetched > 0 && !t.done;
+            }
+            Err(e) if e.starts_with("capture lost") => return Err(e),
+            Err(e) => progress(Err(&e)),
+        }
+        if let Some(why) = give_up() {
+            return Err(why);
+        }
+        if !again {
+            sleep(poll_ms);
+        }
+    }
+}
+
 /// A complete capture of H..=P.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureReport {
@@ -1773,6 +1814,87 @@ mod tests {
                 return Err("HTTP 400: unknown_block".into());
             }
             Ok(json!({"id": id(n, self.tag(n)), "block_num": n}))
+        }
+    }
+
+    /// A chain that makes one block per `interval` ms of a simulated clock until `stop` (then the producer is paused);
+    /// every RPC costs `latency` ms.
+    struct Clocked {
+        chain: Chain,
+        start: u64,
+        stop: u64,
+        interval: u64,
+        latency: u64,
+        clock: std::cell::Cell<u64>,
+    }
+
+    impl Clocked {
+        fn tick(&self) {
+            self.clock.set(self.clock.get() + self.latency);
+            let head = (self.start + self.clock.get() / self.interval).min(self.stop);
+            self.chain.head.set(head);
+        }
+    }
+
+    impl PairSource for Clocked {
+        fn head_lib(&self) -> Result<(u64, u64), String> {
+            self.tick();
+            self.chain.head_lib()
+        }
+        fn block(&self, n: u64) -> Result<Value, String> {
+            self.tick();
+            self.chain.block(n)
+        }
+        fn header_state(&self, n: u64) -> Result<Value, String> {
+            self.tick();
+            self.chain.header_state(n)
+        }
+        fn producer_paused(&self) -> Result<bool, String> {
+            Ok(self.chain.head.get() >= self.stop)
+        }
+    }
+
+    fn capture_with_lib_one_behind(poll_ms: u64) -> Result<CaptureReport, String> {
+        let dir = tempfile::tempdir().unwrap();
+        // LIB = head - 1: each header state is served only while its block is the head (one 500 ms interval).
+        let src = Clocked {
+            chain: Chain::new(98, 1),
+            start: 98,
+            stop: 120,
+            interval: 500,
+            latency: 20,
+            clock: 0.into(),
+        };
+        let mut polls = 0u32;
+        run_capture(
+            &src,
+            dir.path(),
+            100,
+            120,
+            poll_ms,
+            3,
+            &mut |ms| src.clock.set(src.clock.get() + ms),
+            &mut || {
+                polls += 1;
+                (polls > 10_000).then(|| "gave up".to_string())
+            },
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn capture_keeps_up_when_lib_trails_the_head_by_one_block() {
+        let r = capture_with_lib_one_behind(100).unwrap();
+        assert_eq!((r.h, r.p, r.pairs), (100, 120, 21));
+        // The agent's default poll_ms (500, which halt-capture used before it had its own interval) and one poll per
+        // second both miss header states that live for one block interval.
+        for slow in [500, 1000] {
+            assert!(
+                capture_with_lib_one_behind(slow)
+                    .unwrap_err()
+                    .starts_with("capture lost"),
+                "{slow} ms"
+            );
         }
     }
 

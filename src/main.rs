@@ -993,7 +993,6 @@ fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
     let rpc = arg(args, "--rpc").unwrap_or_else(|| cfg.source.rpc_url.clone());
     let src = pulse_cutover::halt::HttpPairSource::new(&rpc, arg(args, "--host-header"))
         .with_producer_api(&cfg.source.producer_api_url);
-    let mut watch = pulse_cutover::halt::CaptureWatch::default();
     let timeout_ms = arg(args, "--timeout-secs")
         .map(|v| {
             v.parse::<u64>()
@@ -1003,41 +1002,37 @@ fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
         .map(|s| s * 1000);
     let started = std::time::Instant::now();
     let mut last: Option<u64> = None;
-    loop {
-        match pulse_cutover::halt::capture_tick(&src, &dir, h, p) {
-            Ok(t) => {
-                if t.through != last {
-                    eprintln!(
-                        "halt-capture: head {} lib {}: pairs captured through {} (H={h}, P={p})",
-                        t.head,
-                        t.lib,
-                        t.through
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "none yet".into())
-                    );
-                    last = t.through;
-                }
-                // Complete once every pair is captured and reconciled with the chain, the producer is paused, and P's id
-                // stayed the same for capture_stable_polls polls (LIB never reaches P once everyone pauses there).
-                use pulse_cutover::halt::PairSource;
-                if watch.observe(&t, src.producer_paused(), hc.capture_stable_polls) {
-                    let r = pulse_cutover::halt::check_capture(&dir, h, p)?;
-                    report(&r);
-                    return Ok(());
-                }
+    let r = pulse_cutover::halt::run_capture(
+        &src,
+        &dir,
+        h,
+        p,
+        hc.capture_poll_ms,
+        hc.capture_stable_polls,
+        &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        &mut || {
+            timeout_ms
+                .filter(|t| started.elapsed().as_millis() as u64 > *t)
+                .map(|_| format!("halt-capture: P={p} not captured before --timeout-secs"))
+        },
+        &mut |t| match t {
+            Ok(t) if t.through != last => {
+                eprintln!(
+                    "halt-capture: head {} lib {}: pairs captured through {} (H={h}, P={p})",
+                    t.head,
+                    t.lib,
+                    t.through
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "none yet".into())
+                );
+                last = t.through;
             }
-            Err(e) if e.starts_with("capture lost") => return Err(e),
+            Ok(_) => {}
             Err(e) => eprintln!("halt-capture: {e} (retrying)"),
-        }
-        if timeout_ms.is_some_and(|t| started.elapsed().as_millis() as u64 > t) {
-            return Err(format!(
-                "halt-capture: P={p} not captured before --timeout-secs"
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(
-            cfg.poll_ms.clamp(100, 1000),
-        ));
-    }
+        },
+    )?;
+    report(&r);
+    Ok(())
 }
 
 fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {

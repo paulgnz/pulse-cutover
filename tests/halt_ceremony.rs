@@ -2594,3 +2594,25 @@ fn halt_the_stop_window_must_cover_the_live_finality_lag_at_arm_and_before_the_f
     assert!(transition(&cfg, "FROZEN").is_none());
     assert!(w.lock_log.borrow().is_empty(), "never locked");
 }
+
+#[test]
+fn halt_capture_polls_on_its_own_interval_well_under_a_block() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    assert_eq!(cfg.halt_ceremony.as_ref().unwrap().capture_poll_ms, 100);
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    let p = dir.path().join("variant.toml");
+    for bad in ["0", "500"] {
+        std::fs::write(
+            &p,
+            text.replace(
+                "[halt_ceremony]\n",
+                &format!("[halt_ceremony]\ncapture_poll_ms = {bad}\n"),
+            ),
+        )
+        .unwrap();
+        let e = Config::load(&p).unwrap_err();
+        assert!(e.contains("capture_poll_ms"), "{bad}: {e}");
+    }
+}

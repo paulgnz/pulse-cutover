@@ -804,6 +804,11 @@ pub struct HaltCeremony {
     /// and block P's id has stayed the same for this many polls. Default 10.
     #[serde(default = "default_capture_stable_polls")]
     pub capture_stable_polls: u32,
+    /// `halt-capture`: how long it sleeps between passes when a pass fetched nothing (a pass that fetched pairs is
+    /// followed at once by another). Each header state is served only while its block is reversible: with one producer
+    /// LIB trails the head by about one block, so a block's header state lives for about 500 ms. Default 100.
+    #[serde(default = "default_capture_poll_ms")]
+    pub capture_poll_ms: u64,
     /// File-drop source of the collected confirmations: a directory of single-signature confirmation files (each
     /// producer's voter `out_file`) or one merged file. The manifest step merges them (`halt-confirmations` does the
     /// same by hand). A network coordinator source is not implemented.
@@ -852,6 +857,9 @@ fn default_voter_check_timeout() -> u64 {
 }
 fn default_capture_stable_polls() -> u32 {
     10
+}
+fn default_capture_poll_ms() -> u64 {
+    100
 }
 
 impl HaltCeremony {
@@ -1544,6 +1552,13 @@ impl Config {
         }
         if hc.capture_stable_polls == 0 {
             return Err("halt_ceremony.capture_stable_polls must be at least 1".into());
+        }
+        if hc.capture_poll_ms == 0 || hc.capture_poll_ms > 400 {
+            return Err(format!(
+                "halt_ceremony.capture_poll_ms = {} must be within 1..=400: a header state may be served for only one \
+                 block interval (500 ms) when LIB trails the head by one block",
+                hc.capture_poll_ms
+            ));
         }
         if let Some(n) = &hc.ceremony_contract {
             if n.is_empty()
