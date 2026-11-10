@@ -1014,6 +1014,64 @@ pub fn signature_problem(body: &Value, sig: &Value, roster: &Roster) -> Option<S
     }
 }
 
+/// Why the voter's `out_file` does not hold THIS node's own signed confirmation (None = it does): every expectation
+/// must be known (nothing is taken from the file), the unsigned body must match all of them, and a signature by
+/// `producer` (this node's voter) must verify: the producer is in `roster`, the key is its schedule key and the
+/// signature recovers to it over [`confirmation_digest`]. A file from an earlier round, or one without a valid
+/// signature of this producer, is refused.
+pub fn own_confirmation_problem(
+    doc: &Value,
+    expect: &ConfirmationExpect,
+    producer: &str,
+    roster: &Roster,
+) -> Option<String> {
+    let unknown = expect.skipped();
+    if !unknown.is_empty() {
+        return Some(format!(
+            "this node's expectations are incomplete ({}): cannot check the voter's confirmation",
+            unknown.join(", ")
+        ));
+    }
+    let Some(obj) = doc.as_object() else {
+        return Some("not a JSON object".into());
+    };
+    let mut body = obj.clone();
+    let sigs = body.remove("signatures");
+    let body = Value::Object(body);
+    let diff = expect.differences(&body);
+    if !diff.is_empty() {
+        return Some(format!(
+            "it confirms another ceremony than this node's: {}",
+            diff.join("; ")
+        ));
+    }
+    if let Err(e) = confirmation_digest(&body) {
+        return Some(e);
+    }
+    let sigs = sigs.and_then(|s| s.as_array().cloned()).unwrap_or_default();
+    let mine: Vec<&Value> = sigs
+        .iter()
+        .filter(|s| s["producer"].as_str() == Some(producer))
+        .collect();
+    if mine.is_empty() {
+        return Some(format!(
+            "it carries no signature of this node's producer {producer} ({} signature(s) in all)",
+            sigs.len()
+        ));
+    }
+    let problems: Vec<String> = mine
+        .iter()
+        .filter_map(|s| signature_problem(&body, s, roster))
+        .collect();
+    if problems.len() == mine.len() {
+        return Some(format!(
+            "the signature of {producer} does not verify: {}",
+            problems.join("; ")
+        ));
+    }
+    None
+}
+
 /// The confirmations of this node's ceremony, merged: one body, every distinct signer once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedConfirmations {

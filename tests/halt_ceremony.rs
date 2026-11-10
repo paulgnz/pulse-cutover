@@ -140,6 +140,8 @@ struct World {
     reorg_after_audit: Cell<bool>,
     /// Blocks above this height are the fork's (0 = no fork).
     fork_above: Cell<u64>,
+    /// What the voter writes to its out_file once restarted with a platform id (None: its own good confirmation).
+    voter_writes: RefCell<Option<Value>>,
     /// A SIGTERM arrives while this command runs.
     stop_during_cmd: RefCell<Option<&'static str>>,
     /// After chain creation, the N-th sleep is a nodeos restart: the lock and the pause are gone (0 = never).
@@ -191,6 +193,7 @@ impl World {
             block_after_adoption: Cell::new(false),
             reorg_after_audit: Cell::new(false),
             fork_above: Cell::new(0),
+            voter_writes: RefCell::new(None),
             stop_during_cmd: RefCell::new(None),
             overshoot: Cell::new(0),
             scheduled_h: Cell::new(0),
@@ -445,11 +448,12 @@ impl ChainOps for World {
             )
             .unwrap();
             if v["confirmation"]["platform_chain_id"].is_string() {
-                std::fs::write(
-                    self.dir.join("voter-out.json"),
-                    confirmation(self, "bp1").to_string(),
-                )
-                .unwrap();
+                let doc = self
+                    .voter_writes
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| confirmation(self, "bp1"));
+                std::fs::write(self.dir.join("voter-out.json"), doc.to_string()).unwrap();
             }
         }
         if cmd == "stop-voter" {
@@ -2271,4 +2275,76 @@ fn halt_an_unchanged_window_is_not_audited_twice() {
     assert!(!entries(&cfg)
         .iter()
         .any(|v| !v["data"]["halt_window_changed"].is_null()));
+}
+
+#[test]
+fn halt_the_voter_signature_must_be_this_nodes_own_full_confirmation() {
+    let unsigned = |w: &World| {
+        let mut c = confirmation(w, "bp1");
+        c["signatures"] = json!([]);
+        c
+    };
+    let earlier_round = |w: &World| {
+        let mut c = confirmation(w, "bp1");
+        c["pause_block_id"] = json!(w.block_id(P - 1));
+        sign_confirmation(c, "bp1")
+    };
+    let other_successor = |w: &World| {
+        let mut c = confirmation(w, "bp1");
+        c["new_chain_id"] = json!("ff".repeat(32));
+        sign_confirmation(c, "bp1")
+    };
+    let only_a_peer = |w: &World| confirmation(w, "bp2");
+    let forged = |w: &World| {
+        // bp1's entry, but signed with bp2's key.
+        let mut c = confirmation(w, "bp2");
+        c["signatures"][0]["producer"] = json!("bp1");
+        c["signatures"][0]["key"] = json!(producer_key("bp1"));
+        c
+    };
+    type Doc<'a> = &'a dyn Fn(&World) -> Value;
+    let cases: [(&str, Doc, &str); 5] = [
+        (
+            "no signature",
+            &unsigned,
+            "no signature of this node's producer bp1",
+        ),
+        ("an earlier round", &earlier_round, "pause_block_id"),
+        ("another successor", &other_successor, "new_chain_id"),
+        (
+            "only a peer's signature",
+            &only_a_peer,
+            "no signature of this node's producer bp1",
+        ),
+        ("a forged signature", &forged, "does not verify"),
+    ];
+    for (what, doc, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        stage_tools(dir.path());
+        let mut cfg = config(dir.path(), "");
+        cfg.halt_ceremony.as_mut().unwrap().voter_check_timeout_secs = 1;
+        let w = World::new(dir.path());
+        drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+        *w.voter_writes.borrow_mut() = Some(doc(&w));
+        run_to_halt(&cfg, &w);
+        let (reason, detail) = halt_reason(&cfg);
+        assert!(reason.contains("did not sign"), "{what}: {reason}");
+        let e = detail["error"].as_str().unwrap();
+        assert!(e.contains(why), "{what}: {e}");
+        assert!(!w.hooks.borrow().contains(&"IGNITE".to_string()), "{what}");
+    }
+    // Its own good confirmation passes, and the expectations it was held to are journaled.
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let expect = entries(&cfg)
+        .into_iter()
+        .find_map(|v| v["data"].get("halt_voter_signature_expect").cloned())
+        .unwrap();
+    assert_eq!(expect["pause_block_id"], json!(w.block_id(P)));
+    assert_eq!(expect["new_chain_id"], json!(SUCCESSOR));
+    assert_eq!(expect["producer"], json!("bp1"));
 }

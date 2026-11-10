@@ -6830,9 +6830,76 @@ impl<'a, O: ChainOps> Machine<'a, O> {
         Ok(Ok(json!({"restart": restart, "check": check})))
     }
 
+    /// The successor chain id the confirmations bind, from this node's own migration genesis: `successor_id_cmd`, its
+    /// last 64-hex output line. Err((cmd, why)) = it failed (or the command is not configured).
+    fn halt_successor_id(
+        &mut self,
+        genesis: &std::path::Path,
+    ) -> Result<Result<String, (String, String)>, String> {
+        let Some(template) = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .and_then(|hc| hc.successor_id_cmd.clone())
+        else {
+            return Ok(Err((
+                String::new(),
+                "halt_ceremony.successor_id_cmd is not set".into(),
+            )));
+        };
+        let cmd = crate::ops::expand_placeholders(
+            &template,
+            &[("genesis".into(), genesis.display().to_string())],
+        );
+        let r = self
+            .halt_cmd(&cmd, self.hook_timeout_ms(), true)?
+            .and_then(|out| {
+                out.lines()
+                    .rev()
+                    .find_map(|l| crate::halt::hex64(l.trim()))
+                    .ok_or_else(|| format!("its output has no 64-hex line: {out}"))
+            });
+        Ok(r.map_err(|e| (cmd, e)))
+    }
+
+    /// The frozen schedule to check this node's own voter signature against: H's captured header state, or (not
+    /// captured yet) the source's live active schedule. Err = neither is readable.
+    fn halt_signature_roster(&self) -> Result<(crate::halt::Roster, &'static str), String> {
+        let hc = self
+            .cfg
+            .halt_ceremony
+            .as_ref()
+            .ok_or("no [halt_ceremony]")?;
+        let h = self.cut_height.ok_or("no cut height")?;
+        let captured = std::fs::read_to_string(crate::halt::state_path(&hc.capture_dir, h))
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
+            .and_then(|v| crate::halt::roster_from_header_state(&v));
+        match captured {
+            Ok(r) => Ok((r, "H's captured header state")),
+            Err(captured_err) => match self.ops.source_producer_schedule() {
+                Ok(Some(live)) => crate::halt::roster_from_header_state(
+                    &json!({"active_schedule": live["active"]}),
+                )
+                .map(|r| (r, "the source's live active schedule")),
+                Ok(None) => Err(format!(
+                    "H's header state is not captured ({captured_err}) and the source did not answer \
+                     get_producer_schedule"
+                )),
+                Err(e) => Err(format!(
+                    "H's header state is not captured ({captured_err}) and get_producer_schedule failed: {e}"
+                )),
+            },
+        }
+    }
+
     /// The halt ceremony, after the second voter feed: wait (up to `voter_check_timeout_secs`, keeping the seal) for the
-    /// voter's `confirmation.out_file` to hold a confirmation of this node's platform id and checkpoint, written after its
-    /// config was. A voter that runs but cannot sign (the known upstream defect, its log repeating "producer pause
+    /// voter's `confirmation.out_file` to hold THIS node's own signed confirmation: every field of the body equal to this
+    /// node's expectations (H, P, the ids of H and P as journaled by the cut and the emptiness audit, the declaration
+    /// digest, the successor id from its own genesis, its own platform id, its own checkpoint), journaled first as
+    /// `halt_voter_signature_expect`, and a signature by the voter's `producer` that verifies against the frozen
+    /// schedule (`halt::own_confirmation_problem`). A file from an earlier round, or one without a verifying signature,
+    /// never passes. A voter that runs but cannot sign (the known upstream defect, its log repeating "producer pause
     /// unverified: true") fails here instead of waiting out the whole confirmation timeout. Ok(Err(why)) = not signed.
     /// A relative or missing out_file cannot be watched: journaled, not waited for.
     fn halt_await_voter_signature(
@@ -6845,52 +6912,94 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             .halt_ceremony
             .clone()
             .expect("halt ceremony configured");
-        let out_file = std::fs::read_to_string(voter_config)
+        let voter = std::fs::read_to_string(voter_config)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| {
-                v["confirmation"]["out_file"]
-                    .as_str()
-                    .map(std::path::PathBuf::from)
-            });
+            .unwrap_or_default();
+        let out_file = voter["confirmation"]["out_file"]
+            .as_str()
+            .map(std::path::PathBuf::from);
         let Some(out_file) = out_file.filter(|p| p.is_absolute()) else {
             return Ok(Ok(json!(
                 "not watched: the voter config has no absolute confirmation.out_file"
             )));
         };
-        let written = std::fs::metadata(voter_config)
-            .and_then(|m| m.modified())
-            .ok();
+        let Some(producer) = voter["producer"].as_str().map(str::to_string) else {
+            return Ok(Err(format!(
+                "the voter config {} names no producer: cannot tell whose signature to check",
+                voter_config.display()
+            )));
+        };
+        // This node's own expectations, all of them, never from the file.
+        let h = self.cut_height.unwrap_or(0);
+        let audit = journaled_halt_window(&self.cfg.journal_path);
+        let genesis = self
+            .cfg
+            .upstream
+            .as_ref()
+            .map(|up| upstream::boot_paths(up, h).1)
+            .unwrap_or_default();
+        let successor = match self.halt_successor_id(&genesis)? {
+            Ok(id) => Some(id),
+            Err((cmd, e)) => {
+                return Ok(Err(format!(
+                    "the successor id could not be computed from this node's genesis (`{cmd}`): {e}"
+                )))
+            }
+        };
+        let expect = crate::halt::ConfirmationExpect {
+            halt_height: Some(h).filter(|h| *h > 0),
+            pause_height: Some(hc.stop_height),
+            halt_block_id: self.cut_block_id.clone(),
+            pause_block_id: audit
+                .as_ref()
+                .and_then(|a| a["p_block_id"].as_str().map(str::to_string)),
+            checkpoint_sha256: self.checkpoint_sha256.clone(),
+            declaration_digest: hc.declaration_digest.clone(),
+            new_chain_id: successor,
+            platform_chain_id: Some(platform.to_string()),
+        };
+        let (roster, roster_from) = match self.halt_signature_roster() {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(format!("the frozen schedule cannot be read: {e}"))),
+        };
+        self.journal.evidence(
+            self.state,
+            json!({"halt_voter_signature_expect": {"producer": producer, "out_file": out_file,
+                "h": expect.halt_height, "p": expect.pause_height, "halt_block_id": expect.halt_block_id,
+                "pause_block_id": expect.pause_block_id, "checkpoint_sha256": expect.checkpoint_sha256,
+                "declaration_digest": expect.declaration_digest, "new_chain_id": expect.new_chain_id,
+                "platform_chain_id": platform, "roster_from": roster_from}}),
+        )?;
         let deadline = self
             .ops
             .now_ms()
             .saturating_add(hc.voter_check_timeout_secs.saturating_mul(1000));
-        let own = self.checkpoint_sha256.clone().unwrap_or_default();
         loop {
-            let fresh = std::fs::metadata(&out_file)
-                .and_then(|m| m.modified())
-                .ok()
-                .is_some_and(|m| written.is_none_or(|w| m >= w));
             let doc = std::fs::read_to_string(&out_file)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-            if let Some(d) = doc.filter(|_| fresh) {
-                let binds = d["platform_chain_id"]
-                    .as_str()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(platform))
-                    && d["checkpoint_sha256"]
-                        .as_str()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(&own));
-                if binds {
-                    return Ok(Ok(json!({"out_file": out_file})));
+                .map_err(|e| format!("unreadable: {e}"))
+                .and_then(|t| {
+                    serde_json::from_str::<serde_json::Value>(&t)
+                        .map_err(|e| format!("not (yet) JSON: {e}"))
+                });
+            let last_problem = match doc {
+                Ok(d) => {
+                    match crate::halt::own_confirmation_problem(&d, &expect, &producer, &roster) {
+                        None => {
+                            return Ok(Ok(json!({"out_file": out_file, "producer": producer,
+                            "checked": "every field and the producer's signature"})))
+                        }
+                        Some(why) => why,
+                    }
                 }
-            }
+                Err(e) => e,
+            };
             if self.ops.now_ms() > deadline {
                 return Ok(Err(format!(
-                    "no confirmation of platform {platform} and this node's checkpoint in {} within {} s. If the voter's \
-                     log repeats `producer pause unverified: true`, it is the known upstream voter defect (it expects \
-                     {{\"paused\": true}} from /v1/producer/paused, Leap 5.0.3 answers a bare boolean) and it will never \
-                     sign (docs/HALT-CEREMONY.md, known upstream blockers)",
+                    "no confirmation of this node's ceremony signed by {producer} in {} within {} s (last: \
+                     {last_problem}). If the voter's log repeats `producer pause unverified: true`, it is the known \
+                     upstream voter defect (it expects {{\"paused\": true}} from /v1/producer/paused, Leap 5.0.3 \
+                     answers a bare boolean) and it will never sign (docs/HALT-CEREMONY.md, known upstream defects)",
                     out_file.display(),
                     hc.voter_check_timeout_secs
                 )));
@@ -7288,30 +7397,16 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             return Ok(false);
         };
         let new_chain_id = match hc.successor_id_cmd.as_deref() {
-            Some(template) => {
-                let cmd = crate::ops::expand_placeholders(
-                    template,
-                    &[("genesis".into(), genesis.display().to_string())],
-                );
-                let r = self
-                    .halt_cmd(&cmd, self.hook_timeout_ms(), true)?
-                    .and_then(|out| {
-                        out.lines()
-                            .rev()
-                            .find_map(|l| crate::halt::hex64(l.trim()))
-                            .ok_or_else(|| format!("its output has no 64-hex line: {out}"))
-                    });
-                match r {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        self.abort(
-                            "halt ceremony: halt_ceremony.successor_id_cmd failed",
-                            json!({"cmd": cmd, "error": e}),
-                        )?;
-                        return Ok(false);
-                    }
+            Some(_) => match self.halt_successor_id(&genesis)? {
+                Ok(id) => Some(id),
+                Err((cmd, e)) => {
+                    self.abort(
+                        "halt ceremony: halt_ceremony.successor_id_cmd failed",
+                        json!({"cmd": cmd, "error": e}),
+                    )?;
+                    return Ok(false);
                 }
-            }
+            },
             None => None,
         };
         let expect = crate::halt::ConfirmationExpect {
