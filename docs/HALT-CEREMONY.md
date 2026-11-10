@@ -2,15 +2,16 @@
 
 *Unreleased, opt-in, off by default. Written against the upstream halt ceremony (PR #129) as of its head
 `b0663ba` (earlier drafts of this mode followed `7a8be9e`). Upstream tools, plugin, node and voter must all be built
-from that one commit. Nothing in this mode has run against live nodes yet: see [what is not implemented or not
-tested](#not-yet-implemented-or-not-tested).*
+from that one commit. One single-host, one-producer dry run on a Leap 5.0.3 rehearsal chain (schedule version 0) has
+reached LIVE with real tools, with local workarounds for the upstream defects below; nothing else has run against live
+nodes: see [what is observed, not implemented or not tested](#not-yet-implemented-or-not-tested).*
 
 ## Known upstream defects
 
-Both are upstream defects; this repo documents them and does not work around them in the voter.
+All three are upstream defects; this repo documents them and does not work around them in the voter or the compare.
 
 **(a) The upstream voter cannot confirm a pause on Leap 5.0.3.** It reads `/v1/producer/paused` as a JSON object
-(`state.get("paused")`), but Leap 5.0.3 answers with the bare boolean `true`. Three sites in
+(`state.get("paused")`), but Leap 5.0.3 answers with the bare boolean `true` (observed on the one-producer dry run). Three sites in
 `crates/pulsevm_core/examples/xpr_cutover_voter.rs` at `b0663ba` do this:
 
 - the pause confirmation, `pause_producer` (~2066–2078). The voter pauses its producer (the `pause` call succeeds),
@@ -71,6 +72,40 @@ still held on the old chain; any OTHER finding HALTS again. Without that decisio
 is the fleet-wide forced path. Keep the source nodeos running, paused and reachable until LIVE (`post_ignite` must not
 stop or repoint it). The manifest step also requires the captured block P to be the audited branch's, so the capture,
 the confirmations and the audit describe one branch.
+
+**(c) The upstream compare does not expect the source-schedule rows the halt converter adds.** At `b0663ba`,
+`xpr_import_check` writes a checkpoint in this mode only with `--leap-snapshot`, and with it writes the source schedule
+into the checkpoint as contract rows under code `eosio`, scope `eosio`, table `migsrcsched` (one header row plus one
+row per producer; `crates/pulsevm_database/src/source_schedule.rs`). `xpr_19_table_compare` compares the checkpoint
+with the SHiP log, which has no such rows, so `contract_table` (one extra table on the Arena side) and `contract_row`
+(one plus the number of producers extra rows) differ on EVERY halt-ceremony checkpoint. The agent refuses, correctly:
+the round STRANDS (lock held) at the conversion with the reason `upstream verification failed`, the journal's
+`upstream_19_table_compare` record has `"result": "MISMATCH"` and `"failing_tables": ["contract_table",
+"contract_row"]`, and the error reads (the one-producer dry run's counts: 3 vs 4 tables, 3 vs 5 rows):
+
+    xpr_19_table_compare FAILED — the nodeos SHiP snapshot and the Arena re-serialization disagree (verification
+    failure): `'…/xpr_19_table_compare' …` exited exit status: 1: table contract_table: nodeos=Some(TableReport {
+    rows: 3, sha256: "…" }) arena=Some(TableReport { rows: 4, sha256: "…" }) …  table contract_row: nodeos=Some(
+    TableReport { rows: 3, … }) arena=Some(TableReport { rows: 5, … }) … 21-table nodeos/Arena comparison FAILED
+    table account: rows=… (the matching tables' lines follow)
+
+With `upstream.rehearsal_allow_compare_mismatch` set (for example to `["global_property"]`), the part after
+`(verification failure)` is ` (not on the rehearsal allowlist, or not the known difference: contract_table,
+contract_row)`. **Until upstream fixes its compare, a halt-mode run cannot pass the compare gate with the unmodified
+upstream tool.**
+
+The rehearsal allowlist cannot express this difference safely, so it is not offered (`contract_table` and
+`contract_row` are refused in `rehearsal_allow_compare_mismatch` at config load, as every table without a known
+signature is). Accepting it safely would need proof that the Arena side is exactly the SHiP rows plus the
+`migsrcsched` table and its rows, and nothing the agent has can show that: the compare prints per-table row counts,
+a hash of each side's whole row set and at most three first differing rows by sorted position (96-byte previews), and
+one inserted row shifts every later position, so the printed rows say nothing about the rest; the counts (+1 table,
++1 + producers rows) would also match a lost real row offset by other extra rows; the importer reports no list of the
+rows it added; and the agent has no reader of its own for the SHiP log or the Arena checkpoint to recompute either
+hash. (The `global_property` and `contract_index_double` signatures are accepted because their whole difference is
+visible in the output: a fixed byte pattern in the only row, or a table entirely absent on one side.) The one-producer
+dry run continued with a compare build that removes exactly those rows, bound to the sidecar's source block, before
+comparing: a rehearsal workaround, not upstream's verification, and not evidence for a real cut.
 
 ## The mode
 
@@ -363,7 +398,10 @@ and reconciled, the local producer reports paused (`source.producer_api_url`), a
 stops short of P. With a single producer LIB trails the head by about one block, so each block's header state can be
 fetched for about one block interval only: run the capture on the producer host itself (a local API), start it before
 H (the `on_freeze` hook below does), and keep `capture_poll_ms` well under 500 ms (default 100). A capture that falls
-behind there exits `capture lost to finality` and the round cannot boot. Given the base config (no H yet, as `await` uses it) it reads the config `await` derived for the
+behind there exits `capture lost to finality` and the round cannot boot. Observed on the one-producer dry run (Leap
+5.0.3, schedule version 0): `get_block_header_state` was served only for the head (head − 1 was already
+irreversible), so each block of H..P was capturable for about one block interval, and the 100 ms poll captured all 25
+pairs. Given the base config (no H yet, as `await` uses it) it reads the config `await` derived for the
 ceremony in progress, `<journal dir>/ceremony-<event id>.toml`, written when the ARM arrives; so the `on_freeze` hook
 (which runs after ARM) can name the base config: `setsid pulse-cutover halt-capture --config
 /etc/pulse-cutover/ceremony.toml >/var/log/halt-capture.log 2>&1 &`.
@@ -472,10 +510,11 @@ A starting point, each value within `src/config.rs` validation and the voter's o
 | `confirmations_timeout_secs` | 3600 | collection is by hand |
 | `committee_size` | 4 | quorum 3 |
 
-## Single-host, one-producer dry run — UNTESTED starting values
+## Single-host, one-producer dry run — starting values (used once)
 
 The first run to do, on one host with one producer (`committee_size = 1`, quorum 1). These values were suggested by a
-review as a starting point; none has been run.
+review as a starting point. The first dry run used them (with P − H = max(24, 2 × (largest lag + 2) + 12) and
+`confirmations_timeout_secs = 3600`) and reached LIVE; one run is not a characterisation.
 
 | Setting | Value | Why |
 |---|---|---|
@@ -503,6 +542,10 @@ ignition HALTS (with the `--accept-source-finding` exit), it does not go LIVE on
 - the empty-block shape: `curl -s -X POST http://127.0.0.1:8888/v1/chain/get_block -d '{"block_num_or_id": <a recent
   empty block>}'`. It must carry `"transactions": []` and a `transaction_mroot` of exactly 64 zeros; an answer without
   either is never counted as empty, and the round strands.
+
+Both shapes were observed as described on a Leap 5.0.3 node in the dry run (schedule version 0): the authority printed
+as `[0, {"threshold": 1, "keys": [..]}]`, and an empty block carried `"transactions": []` and a `transaction_mroot` of
+64 zeros.
 
 Version 0: the schedule pin is enforced at every version (converter, genesis, voters, this agent), but upstream's
 consistency check of the snapshot's active schedule against the pending-schedule hash in H's signed digest applies
@@ -655,34 +698,44 @@ Not implemented:
 - obtaining the declaration digest without running a voter (no standalone upstream tool computes it from a roster
   file without a key);
 - re-asserting the lock after the agent has exited;
-- a workaround for the upstream voter's pause check on Leap 5.0.3, or for its window scan (see known upstream
-  defects): reported upstream.
+- a workaround for the upstream voter's pause check on Leap 5.0.3, for its window scan, or for the compare's
+  source-schedule rows (see known upstream defects): reported upstream.
+
+Observed once, on a single-host, one-producer dry run on a Leap 5.0.3 rehearsal chain at schedule version 0 (upstream
+at `b0663ba`, its voter locally patched for defect (a) and its compare replaced by a filtering build for defect (c); the
+source seeded with secondary-index rows and a permission link because of an agent defect since fixed, see the
+changelog). The run reached LIVE, so the conversion, the voter feeds, chain creation, the manifest step and a target
+booting with `migration_local_checkpoint_sha256` and the halt manifest have each run once end to end; beyond that:
+
+- `/v1/producer/paused` returns a bare boolean;
+- `get_producer_schedule` prints each authority as `[0, {threshold, keys}]`;
+- an empty block has `"transactions": []` and a `transaction_mroot` of 64 zeros;
+- `get_block_header_state` is served only for the head (head − 1 is already irreversible with one producer), so each
+  block of H..P is capturable for about one block interval; `halt-capture` at `capture_poll_ms = 100` captured all 25
+  pairs;
+- this agent's schedule hash equals `xpr_snapshot_schedule`'s on the real snapshot, and its confirmation digest
+  (`--print-digests`) equals the voter's;
+- one block of overshoot past P was produced before the pause and was audited by the branch audit;
+- after the voter's pause, the documented abort (stop the voter, stop the agent, the plain rollback refusing, then
+  `--force-stranded --i-understand`) resumed the producer and reopened writes.
 
 Verified only by unit and integration tests with mock nodes and shell fakes (`src/halt.rs`, `src/keys.rs`,
-`tests/halt_ceremony.rs`, `src/coord.rs`, `control/test/halt.test.mjs`); never run against:
+`tests/halt_ceremony.rs`, `src/coord.rs`, `control/test/halt.test.mjs`), or seen only in the one run above; never run
+against:
 
-- a real voter (its config reload on restart, `--preflight` output, its confirmation log line), ceremony contract and
-  its `init` push, nodeos 5.0.3 producer API or `get_block_header_state` answers (the schedule shape in particular);
-- the confirmation digest against the upstream code at run time: it was reviewed field by field against the upstream
-  source and is checked against an independently computed vector; the voter-log cross-check needs a voter that signs;
-- the recommended starting values;
-- the schedule hash against `xpr_snapshot_schedule` output from a real snapshot (only against an independently
-  computed vector), and `get_producer_schedule`'s shape on a real Leap 5.0.3 node;
-- the branch audit and its guards against a real reorg above P, against real `get_block` `previous` links, and after
-  ignition on a real target;
-- the lag sampling against a real 21-producer round;
-- `halt-capture` with `capture_poll_ms = 100` on a real one-producer chain;
-- the finality-lag stop-window check against a real chain's head − LIB;
-- the real upstream tools: `xpr_import_check --leap-snapshot --schedule-sha256`, `xpr_halt_ceremony chain-id` on a
-  genesis with the schedule pin, the attach tool's input
-  manifest and output shape with the lags, `xpr_verify_manifest` on a real bundle;
-- a booting target with `migration_local_checkpoint_sha256` and the halt manifest;
-- several hosts agreeing on one blockchain id through their `create_chain_cmd`;
+- more than one producer: overshoot past P across many producers, the fleet gate with voter pauses, several hosts
+  agreeing on one blockchain id through their `create_chain_cmd`, the lag sampling against a real 21-producer round;
+- a schedule version above 0 (upstream's check of the snapshot's active schedule against the pending-schedule hash in
+  H's signed digest applies only there; see version 0 above);
+- the branch audit and its guards against a real reorg above P, and after ignition on a real target over time;
+- a sustained LIVE period after ignition (the dry run shows only that LIVE was reached);
+- the HALTED hold under a real `cutover.sh abort`, and the post-ignition accept path (`unhalt
+  --accept-source-finding`) on real nodes;
+- the unpatched upstream voter signing (defect (a)), and the unmodified upstream compare passing a halt checkpoint
+  (defect (c));
 - the example voter unit and check script on a real host (systemd, ownership, the `ProtectHome` / state directory
   layout);
-- the STRANDED and HALTED holds under a real `cutover.sh abort` (signal, wait, the refused plain rollback, the forced
-  one);
+- the recommended starting values for 4 producers;
 - the timing on mainnet scale: P − H against the real finality lag, the capture keeping up, the conversion and
   confirmation windows, one schedule round of quiescence against 21 producers;
-- multi-producer behaviour (overshoot past P across 21 producers, the fleet gate with voter pauses);
 - the model checker (`tests/model.rs`) does not cover this mode.
