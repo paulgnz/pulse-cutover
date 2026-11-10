@@ -1571,6 +1571,28 @@ impl Config {
         if hc.capture_stable_polls == 0 {
             return Err("halt_ceremony.capture_stable_polls must be at least 1".into());
         }
+        // The finality-lag sampling: 0 (window or margin) is a rehearsal-only setting (a production-profile problem);
+        // an hour of sampling or a margin past the stop window's own limit would make ARM impossible.
+        if hc.lag_window_ms.is_some_and(|w| w > 3_600_000) {
+            return Err(format!(
+                "halt_ceremony.lag_window_ms = {} must be within 0..=3600000 (one hour)",
+                hc.lag_window_ms.unwrap_or(0)
+            ));
+        }
+        if hc.lag_margin_blocks > crate::halt::MAX_STOP_WINDOW_BLOCKS {
+            return Err(format!(
+                "halt_ceremony.lag_margin_blocks = {} must be within 0..={}",
+                hc.lag_margin_blocks,
+                crate::halt::MAX_STOP_WINDOW_BLOCKS
+            ));
+        }
+        // The halt ceremony's seal is the admission lock: without it nothing refuses transactions from the freeze on,
+        // and the strand and halt holds have nothing to hold.
+        if !c.admission_lock {
+            return Err("[halt_ceremony] needs ceremony.admission_lock = true (the lock is what the halt ceremony holds \
+                        from the freeze until LIVE)"
+                .into());
+        }
         if hc.capture_poll_ms == 0 || hc.capture_poll_ms > 400 {
             return Err(format!(
                 "halt_ceremony.capture_poll_ms = {} must be within 1..=400: a header state may be served for only one \
@@ -1604,6 +1626,8 @@ impl Config {
                 "declaration_digest": hc.declaration_digest.as_ref().map(|d| d.to_lowercase()),
                 "schedule_version": hc.schedule_version,
                 "schedule_sha256": hc.schedule_sha256.as_ref().map(|d| d.to_lowercase()),
+                "lag_window_ms": hc.lag_window(),
+                "lag_margin_blocks": hc.lag_margin_blocks,
                 "ceremony_contract": hc.ceremony_contract,
                 "committee_size": hc.committee_size,
             }),
@@ -1789,6 +1813,12 @@ impl Config {
             let round = (hc.committee_size as u64).saturating_mul(PRODUCER_TURN_MS);
             if hc.quiescence_ms() < round {
                 out.push(format!("halt_ceremony.quiescence_min_ms = {} is shorter than one schedule round ({} producers x 12 blocks x 500 ms = {round} ms)", hc.quiescence_ms(), hc.committee_size));
+            }
+            if hc.lag_window() < round {
+                out.push(format!("halt_ceremony.lag_window_ms = {} is shorter than one schedule round ({round} ms): the largest finality lag over a round is not sampled (0 is rehearsal only)", hc.lag_window()));
+            }
+            if hc.lag_margin_blocks == 0 {
+                out.push("halt_ceremony.lag_margin_blocks = 0 (rehearsal only: the stop window gets no margin over the largest sampled lag)".into());
             }
             for (k, unset) in [
                 ("voter_restart_cmd", hc.voter_restart_cmd.is_none()),

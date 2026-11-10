@@ -1706,10 +1706,11 @@ fn halt_config_validation_and_production_problems() {
         .collect();
     assert_eq!(
         halt_probs.len(),
-        1,
-        "only the shortened test quiescence: {halt_probs:?}"
+        2,
+        "only the shortened test quiescence and lag window: {halt_probs:?}"
     );
     assert!(halt_probs[0].contains("quiescence_min_ms = 50"));
+    assert!(halt_probs[1].contains("lag_window_ms = 1000"));
     // The default quiescence is one schedule round: committee_size x 12 blocks x 500 ms.
     assert_eq!(
         load(text.replace("quiescence_min_ms = 50", ""))
@@ -3032,4 +3033,48 @@ fn halt_arm_must_leave_one_sampling_window_before_the_freeze() {
         e.contains("preflight failed") && e.contains("ARM earlier"),
         "{e}"
     );
+}
+
+#[test]
+fn halt_lag_settings_are_validated_profiled_and_bound_and_the_lock_is_required() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let cfg = config(dir.path(), "");
+    let text = std::fs::read_to_string(dir.path().join("ceremony.toml")).unwrap();
+    let load = |t: String| {
+        let p = dir.path().join("variant.toml");
+        std::fs::write(&p, t).unwrap();
+        Config::load(&p)
+    };
+    assert!(
+        load(text.replace("lag_window_ms = 1000", "lag_window_ms = 3600001"))
+            .unwrap_err()
+            .contains("lag_window_ms")
+    );
+    assert!(load(text.replace(
+        "lag_window_ms = 1000",
+        "lag_window_ms = 1000\nlag_margin_blocks = 5000"
+    ))
+    .unwrap_err()
+    .contains("lag_margin_blocks"));
+    assert!(
+        load(text.replace("[ceremony]\n", "[ceremony]\nadmission_lock = false\n"))
+            .unwrap_err()
+            .contains("admission_lock = true")
+    );
+    // 0 is rehearsal only: a production-profile problem.
+    let zero = load(text.replace(
+        "lag_window_ms = 1000",
+        "lag_window_ms = 0\nlag_margin_blocks = 0",
+    ))
+    .unwrap();
+    let problems = zero.production_problems().join("\n");
+    assert!(
+        problems.contains("lag_window_ms = 0") && problems.contains("lag_margin_blocks = 0"),
+        "{problems}"
+    );
+    // Both are part of the halt binding a journal is armed with.
+    let b = cfg.halt_binding();
+    assert_eq!(b["lag_window_ms"], json!(1000));
+    assert_eq!(b["lag_margin_blocks"], json!(2));
 }
