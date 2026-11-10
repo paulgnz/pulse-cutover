@@ -208,9 +208,9 @@ pub fn pack_schedule_hash(version: u32, members: &[(u64, [u8; 33])]) -> [u8; 32]
     sha2::Sha256::digest(&packed).into()
 }
 
-/// The single K1 block-signing key of one schedule entry, accepting exactly the shape Leap 5.0.3 prints in
-/// `get_producer_schedule` and `get_block_header_state`: `"authority": [0 | "block_signing_authority_v0", {"threshold":
-/// 1, "keys": [{"key": .., "weight": 1}]}]`. Refused: the pre-2.0 `block_signing_key` form (an entry without
+/// The single K1 block-signing key of one schedule entry, accepting exactly the shapes that denote a v0 block-signing
+/// authority in `get_producer_schedule` and `get_block_header_state`: `"authority": [0 | 1 | "block_signing_authority_v0",
+/// {"threshold": 1, "keys": [{"key": .., "weight": 1}]}]` (0 and 1 as the upstream voter accepts them). Refused: the pre-2.0 `block_signing_key` form (an entry without
 /// `authority`: no Leap 5 node prints it, and accepting it would let a schedule the published hash was never computed
 /// over pass as one), any other variant tag or array shape, a threshold, weight or key count other than one, and any
 /// field the authority object or a key entry does not have in that form. Upstream's converter and the published
@@ -231,7 +231,11 @@ pub fn schedule_entry_key(entry: &Value, name: &str) -> Result<String, String> {
     let [tag, inner] = auth.as_array().map(Vec::as_slice).unwrap_or_default() else {
         return Err(unsupported());
     };
-    let v0 = tag.as_u64() == Some(0) || tag.as_str() == Some("block_signing_authority_v0");
+    // The forms that denote the one v0 block-signing authority: the numeric tags 0 and 1 the upstream voter and
+    // `migration_attach` accept (their comment: Leap 4 prints 0, Leap 5 prints 1) and the ABI type name. All hash the
+    // same (`pack_schedule_hash` packs tag 0). Confirm the real form with one curl before a run (docs).
+    let v0 = matches!(tag.as_u64(), Some(0) | Some(1))
+        || tag.as_str() == Some("block_signing_authority_v0");
     let only = |v: &Value, fields: &[&str]| {
         v.as_object()
             .is_some_and(|o| o.keys().all(|k| fields.contains(&k.as_str())))
@@ -650,8 +654,9 @@ fn block_id_at(b: &Value, n: u64, what: &str) -> Result<String, String> {
     }
 }
 
-/// A block carries no transaction: an empty `transactions` list AND an all-zero `transaction_mroot`, both present (Leap's
-/// `get_block` always prints both). Fails closed: an answer missing either cannot prove the block empty.
+/// A block carries no transaction: an empty `transactions` list AND a `transaction_mroot` of exactly 64 zero hex digits
+/// (the upstream voter requires the same), both present (Leap's `get_block` always prints both). Fails closed: an answer
+/// missing either, or with a root of another length, cannot prove the block empty.
 pub fn block_is_empty(b: &Value) -> bool {
     let no_list = b
         .get("transactions")
@@ -660,7 +665,7 @@ pub fn block_is_empty(b: &Value) -> bool {
     let zero_root = b
         .get("transaction_mroot")
         .and_then(|v| v.as_str())
-        .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c == b'0'));
+        .is_some_and(|r| r.len() == 64 && r.bytes().all(|c| c == b'0'));
     no_list && zero_root
 }
 
@@ -1520,6 +1525,18 @@ mod tests {
         assert!(!block_is_empty(&json!({"id": "x"})));
         assert!(!block_is_empty(&json!({"transactions": []})));
         assert!(!block_is_empty(&json!({"transaction_mroot": zero})));
+        // The root must be exactly 64 zero hex digits.
+        for root in [
+            "0".to_string(),
+            "0".repeat(63),
+            "0".repeat(65),
+            String::new(),
+        ] {
+            assert!(
+                !block_is_empty(&json!({"transactions": [], "transaction_mroot": root})),
+                "{root:?}"
+            );
+        }
     }
 
     #[test]
@@ -1699,6 +1716,8 @@ mod tests {
         let k = crate::keys::format_public_k1(&a);
         for bad in [
             json!([17, {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
+            json!([2, {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
+            json!(["1", {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
             json!(["block_signing_authority_v1", {"threshold": 1, "keys": [{"key": k, "weight": 1}]}]),
             json!([0, {"threshold": 1, "keys": [{"key": k, "weight": 1}]}, 0]),
             json!({"threshold": 1, "keys": [{"key": k, "weight": 1}]}),
@@ -1717,13 +1736,18 @@ mod tests {
                 "{bad}"
             );
         }
-        let mut numeric = live.clone();
-        numeric["active"]["producers"][0]["authority"][0] = json!(0);
-        assert_eq!(
-            schedule_pin_problem(&numeric, SCHEDULE_VECTOR, None),
-            None,
-            "tag 0 as a number"
-        );
+        // The forms of the one v0 authority hash identically: tag 0, tag 1 (as the upstream voter accepts), the type name.
+        for tag in [json!(0), json!(1), json!("block_signing_authority_v0")] {
+            let mut v = live.clone();
+            for i in 0..3 {
+                v["active"]["producers"][i]["authority"][0] = tag.clone();
+            }
+            assert_eq!(
+                schedule_pin_problem(&v, SCHEDULE_VECTOR, None),
+                None,
+                "tag {tag}"
+            );
+        }
     }
 
     #[test]
