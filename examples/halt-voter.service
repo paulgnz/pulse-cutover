@@ -9,6 +9,9 @@
 # Paths:
 # - config, roster and key files in /etc/xpr-cutover-voter, owned by the voter user (keys 0600);
 # - confirmation.out_file in the state directory below (/var/lib/xpr-cutover-voter);
+# - the voter persists a finalization marker next to its config (<config>.finalized) so its pause survives a restart
+#   while chain reads fail; the config directory is therefore writable by this unit (ReadWritePaths below). Without
+#   that the voter logs "could not persist the finalization marker: ... Read-only file system" on every start;
 # - the migration genesis the agent writes lives in [upstream] work_dir (examples/ceremony.toml:
 #   /var/lib/pulse-cutover/upstream): that directory and its parents must be traversable (o+x) and the genesis readable
 #   by this user. ProtectHome=true hides /home, /root and /run/user from this unit, so never put it there.
@@ -36,7 +39,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/xpr-cutover-voter
+ReadWritePaths=/var/lib/xpr-cutover-voter /etc/xpr-cutover-voter
 StandardOutput=journal
 StandardError=journal
 
