@@ -847,7 +847,7 @@ pub fn compare_failing_tables(output: &str) -> Vec<String> {
     let mut failing: Vec<String> = vec![];
     for c in re.captures_iter(output) {
         let (name, rest) = (&c[1], c[2].trim_start());
-        if rest.starts_with("rows=") {
+        if rest.starts_with("rows=") || compare_line_is_field_match(name, rest) {
             continue;
         }
         if !failing.iter().any(|f| f == name) {
@@ -855,6 +855,16 @@ pub fn compare_failing_tables(output: &str) -> Vec<String> {
         }
     }
     failing
+}
+
+/// Upstream PR #129 from cc8f84fe compares `global_property` field by field (the two rows differ in length by design)
+/// and prints `table global_property: equal field by field; ignored the Leap-only fields (...)` instead of `rows=…`.
+/// That form counts as a match for `global_property` only; any other table must still print `rows=`.
+pub const GLOBAL_PROPERTY_FIELD_MATCH: &str =
+    "equal field by field; ignored the Leap-only fields (";
+
+fn compare_line_is_field_match(table: &str, rest: &str) -> bool {
+    table == "global_property" && rest.starts_with(GLOBAL_PROPERTY_FIELD_MATCH)
 }
 
 /// Every table `xpr_19_table_compare` (PulseVM v1.0.0) reports. A passing comparison must print a
@@ -1005,11 +1015,15 @@ pub fn compare_missing_tables(output: &str, failing: &[String]) -> Vec<String> {
             // As in compare_failing_tables: a failed command's first stdout line shares a line with
             // the error prefix.
             let re = regex::Regex::new(&format!(
-                r"(?m)(?:^|[\s:])table {}: rows=",
+                r"(?m)(?:^|[\s:])table {}: (.*)$",
                 regex::escape(t)
             ))
             .expect("regex");
-            !re.is_match(output)
+            let reported = re.captures_iter(output).any(|c| {
+                let rest = c[1].trim_start();
+                rest.starts_with("rows=") || compare_line_is_field_match(t, rest)
+            });
+            !reported
         })
         .map(|t| t.to_string())
         .collect()
@@ -2242,6 +2256,33 @@ mod tests {
     }
 
     #[test]
+    fn global_property_field_by_field_line_counts_as_a_match_for_that_table_only() {
+        // Upstream cc8f84fe's passing output for global_property (measured on the dry-run box).
+        let gp = "table global_property: equal field by field; ignored the Leap-only fields (proposed-schedule prefix, \
+                  deferred_trx_expiration_window=600, max_transaction_delay=3888000); nodeos row 157 bytes, PulseVM row 143 bytes";
+        let mut o: String = REQUIRED_COMPARE_TABLES
+            .iter()
+            .filter(|t| **t != "global_property")
+            .map(|t| format!("table {t}: rows=1 sha256=aa\n"))
+            .collect();
+        o.push_str(gp);
+        o.push_str("\n21-table nodeos/Arena comparison passed\n");
+        assert!(compare_missing_tables(&o, &[]).is_empty());
+        assert!(compare_failing_tables(&o).is_empty());
+        // The same wording for any other table is not a match.
+        let other = o.replace(
+            "table permission: rows=1 sha256=aa",
+            "table permission: equal field by field; ignored the Leap-only fields (x)",
+        );
+        assert_eq!(compare_missing_tables(&other, &[]), ["permission"]);
+        assert_eq!(compare_failing_tables(&other), ["permission"]);
+        // A field-by-field FAILURE (upstream prints the decoder's error instead) still fails.
+        let bad = o.replace(gp, "table global_property: chain_id differs");
+        assert_eq!(compare_failing_tables(&bad), ["global_property"]);
+        assert_eq!(compare_missing_tables(&bad, &[]), ["global_property"]);
+    }
+
+    #[test]
     fn an_unreported_table_is_accepted_only_when_provably_empty_on_both_sides() {
         let summary = json!({"import_summary": {"index64_rows": 0, "permission_links": 0, "index128_rows": 7}});
         let lines = |omit: &[&str], closing: &str| {
@@ -2332,7 +2373,8 @@ mod tests {
         ))
         .unwrap();
         let chain = "71ee83bcf52142d61019d95f9cc5427ba6a0d7ff8accd9e2088ae2abeaf3d3dd";
-        let re = regex::Regex::new(r"(?m)^(\s*arena present=true bytes=\d+ hex=)([0-9a-f]+)").unwrap();
+        let re =
+            regex::Regex::new(r"(?m)^(\s*arena present=true bytes=\d+ hex=)([0-9a-f]+)").unwrap();
         let hex_now = re.captures(&out).unwrap()[2].to_string();
         let with = |caps: [u32; 3]| {
             let mut b = hex::decode(&hex_now[..hex_now.len() - hex_now.len() % 2]).unwrap();
@@ -2341,14 +2383,30 @@ mod tests {
             }
             out.replacen(&hex_now, &hex::encode(b), 1)
         };
-        let ok = known_compare_difference("global_property", &with([3_000_000_000, 1_000_000_000, 100_000]), chain)
-            .unwrap();
+        let ok = known_compare_difference(
+            "global_property",
+            &with([3_000_000_000, 1_000_000_000, 100_000]),
+            chain,
+        )
+        .unwrap();
         assert!(ok.contains("pinned point values"), "{ok}");
         // Unchanged v1.0.0 rows still pass without the note.
-        assert!(!known_compare_difference("global_property", &out, chain).unwrap().contains("pinned point values"));
+        assert!(!known_compare_difference("global_property", &out, chain)
+            .unwrap()
+            .contains("pinned point values"));
         // Any other value, or only some of the three, is a real mismatch.
-        assert!(known_compare_difference("global_property", &with([3_000_000_000, 1_000_000_000, 100_001]), chain).is_err());
-        assert!(known_compare_difference("global_property", &with([2_999_999_999, 1_000_000_000, 100_000]), chain).is_err());
+        assert!(known_compare_difference(
+            "global_property",
+            &with([3_000_000_000, 1_000_000_000, 100_001]),
+            chain
+        )
+        .is_err());
+        assert!(known_compare_difference(
+            "global_property",
+            &with([2_999_999_999, 1_000_000_000, 100_000]),
+            chain
+        )
+        .is_err());
     }
 
     #[test]
