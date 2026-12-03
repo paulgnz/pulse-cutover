@@ -1093,7 +1093,7 @@ selected by `[ceremony] import_backend = "fork" | "upstream"`:
      `ignite_cmd` makes metalgo track `{subnet_id}` and restarts it. `ignite_started` is
      journaled before it runs, so any failure from here HALTS (sealed), as for the fork backend.
   4. The target must come up at the cut height with the cut block id (lineage) and the event's
-     pinned `target_chain_id` ([§2c](#2c-a-new-chain_id-pinned-in-the-signed-event-rc33)). The edge reaches the node as `/ext/bc/<id>/v1/chain?route=/v1/chain/<m>`.
+     pinned `target_chain_id` ([§2c](#2c-a-new-chain_id-pinned-in-the-signed-event-rc33)). The edge reaches the node as `/ext/bc/<id>/v1/chain/<m>` (per-method routes, PulseVM PR #129 and later) and falls back to `/ext/bc/<id>/v1/chain?route=/v1/chain/<m>` (v1.0.0).
 
   An upstream ignite is **refused for XPR mainnet** while the upstream items in
   [UPSTREAM-ASKS.md](UPSTREAM-ASKS.md) are open (`upstream::ignite_pending_reasons()` is non-empty: a pinnable

@@ -5,6 +5,12 @@ Release notes per tag. Earlier releases are described in their tag messages and 
 
 ## Unreleased
 
+**Edge: per-method native routes.** PulseVM PR #129 registers every `/v1/chain/<method>` as its own route and no
+longer serves `/v1/chain?route=…`; through the old form every native call was a 404 (found on the rehearsal box). The
+edge now asks the exact path first and falls back to the query form on a 404, keeping whichever answers, so one build
+works against v1.0.0 and against PR #129 heads. The JSON-RPC "block not found" code 3100002 (PR #129) is mapped like
+the old 404, so `get_raw_block` and the block polyfills keep answering a nodeos-shaped 400 `unknown_block_exception`.
+
 **Halt ceremony mode** (`[halt_ceremony]`, opt-in, off by default; docs/HALT-CEREMONY.md). Cooperation with the
 upstream halt ceremony (PulseVM PR #129). Without the section nothing changes. With it (producer mode,
 `schedule_at_h`, upstream backend):

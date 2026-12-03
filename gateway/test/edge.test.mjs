@@ -50,23 +50,32 @@ function json(res, status, body) { res.writeHead(status, { 'content-type': 'appl
 const leapTxErr = (code, name, what, message, file, line_number, method) => ({ code: 500, message: 'Internal Service Error', error: { code, name, what, details: [{ message, file, line_number, method }] } });
 const nodeosErr = (what) => ({ code: 500, message: what, error: { code: 0, name: 'internal_error', what, details: [{ message: what, file: '', line_number: 0, method: '' }] } });
 
-function mockNode(req, res, body) {
+function mockNode(req, res, body, mode = 'route') {
   const url = new URL(req.url, 'http://x');
   seen.push({ path: url.pathname + url.search, host: req.headers.host, body });
   if (url.pathname === `/ext/bc/${BID}/rpc`) {
     const { id, method, params } = JSON.parse(body);
     if (method === 'pulsevm.getRawBlock') {
       if (params.block_num_or_id === '999') return json(res, 200, { jsonrpc: '2.0', id, error: { code: 404, message: 'block_not_found', data: 'block 999 not found' } });
+      if (params.block_num_or_id === '997') return json(res, 200, { jsonrpc: '2.0', id, error: { code: 3100002, message: 'unknown_block_exception', data: 'Could not find block: 997' } });
       return json(res, 200, { jsonrpc: '2.0', id, result: blockJson(Number(params.block_num_or_id)) });
     }
     if (method === 'pulsevm.getProducers') return json(res, 200, { jsonrpc: '2.0', id, result: { schedule_version: 3, active_producers: ['alpha', 'bravo'] } });
     return json(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } });
   }
-  // Like metalgo 1.14: the VM's "/v1/chain" handler is an EXACT route, so /v1/chain/<name> is a 404 and the
-  // node reads the method from the full URL (query included), as PulseVM v1.0.0's extract_method does.
-  if (url.pathname !== `/ext/bc/${BID}/v1/chain`) return json(res, 404, nodeosErr('Not found'));
-  const m = (url.pathname + url.search).split('/v1/chain/')[1]?.split(/[?&]/)[0]?.match(/^(\w+)$/);
-  if (!m) return json(res, 404, nodeosErr('Not found'));
+  // metalgo 1.14 matches VM routes exactly. mode 'route' is PulseVM v1.0.0: one "/v1/chain" route, the method read
+  // from the full URL (query included), so /v1/chain/<name> is a 404. mode 'exact' is PR #129 and later: every
+  // /v1/chain/<name> is its own route and the query form is not served. Route misses are plain text, like metalgo's.
+  const plain404 = () => { res.writeHead(404, { 'content-type': 'text/plain' }); res.end('404 page not found\n'); };
+  let m;
+  if (mode === 'exact') {
+    m = url.search ? null : url.pathname.match(new RegExp(`^/ext/bc/${BID}/v1/chain/(\\w+)$`));
+    if (!m) return plain404();
+  } else {
+    if (url.pathname !== `/ext/bc/${BID}/v1/chain`) return plain404();
+    m = (url.pathname + url.search).split('/v1/chain/')[1]?.split(/[?&]/)[0]?.match(/^(\w+)$/);
+    if (!m) return json(res, 404, nodeosErr('Not found'));
+  }
   let p; try { p = JSON.parse(body || '{}'); } catch { return json(res, 400, nodeosErr('Invalid JSON')); }
   switch (m[1]) {
     case 'get_info': return json(res, 200, nativeInfo);
@@ -627,4 +636,35 @@ test('get_required_keys: an eosjs/@proton/js-shaped transaction (expiration .000
   const native = { ...trx, expiration: '2026-10-02T00:24:36', max_net_usage_words: 0, max_cpu_usage_ms: 0, delay_sec: 0 };
   await call('get_required_keys', { transaction: native, available_keys: [DEV_EOS] });
   assert.deepEqual(JSON.parse(lastSeen('/get_required_keys').body).transaction, native);
+});
+
+test('native routes: exact /v1/chain/<name> first, query form as the fallback, the working form kept', async () => {
+  // v1.0.0-style node (the shared mock), fresh edge: one probe on the exact path, then only the query form.
+  const m0 = seen.length;
+  const e1 = await startEdge({ NATIVE_BASE: `http://127.0.0.1:${node.address().port}/ext/bc/${BID}`, FEDERATOR_URL: `http://127.0.0.1:${fed.address().port}`, STATIC_DIR: staticDir });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await call('get_account', { account_name: 'alice' }, 'POST', e1.url)).status, 200);
+    const mine = seen.slice(m0).filter((s) => s.path.includes('/v1/chain'));
+    assert.equal(mine.filter((s) => !s.path.includes('?route=')).length, 1, 'the exact path is probed once and never again');
+    assert.equal(mine.filter((s) => s.path.includes('/v1/chain?route=/v1/chain/get_account')).length, 3);
+  } finally { e1.p.kill(); }
+  // PR #129-style node: exact routes only.
+  const mark = seen.length;
+  const node2 = await listen((q, r, b) => mockNode(q, r, b, 'exact'));
+  const e2 = await startEdge({ NATIVE_BASE: `http://127.0.0.1:${node2.address().port}/ext/bc/${BID}`, FEDERATOR_URL: `http://127.0.0.1:${fed.address().port}`, STATIC_DIR: staticDir });
+  try {
+    const info = await call('get_info', {}, 'POST', e2.url);
+    assert.equal(info.status, 200);
+    assert.equal(info.json.chain_id, nativeInfo.chain_id);
+    const acct = await call('get_account', { account_name: 'alice' }, 'POST', e2.url);
+    assert.equal(acct.status, 200);
+    const mine = seen.slice(mark).filter((s) => s.path.includes('/v1/chain'));
+    assert.ok(mine.length >= 2);
+    assert.ok(mine.every((s) => !s.path.includes('?route=')), 'no query-form request reaches an exact-route node');
+  } finally { e2.p.kill(); node2.close(); }
+});
+test('get_raw_block: the JSON-RPC not-found code 3100002 (PR #129 and later) is the same nodeos-shaped 400', async () => {
+  const e = await call('get_raw_block', { block_num_or_id: 997 });
+  isNodeosError(e, 400);
+  assert.equal(e.json.error.name, 'unknown_block_exception');
 });
