@@ -326,19 +326,21 @@ function request(url, { method = 'POST', body, headers = {} } = {}) {
 //   - PulseVM v1.0.0 registers one "/v1/chain" route and picks the method out of the full URL, so the method has to
 //     ride in the query: /v1/chain?route=/v1/chain/<name> (the exact path is a metalgo 404 there).
 // The edge asks the exact path first and falls back to the query form on a 404; the first form that answers
-// anything but a 404 is kept for the life of the process, so the probe costs one extra request, once.
+// anything but a 404 or a 5xx is kept for the life of the process, so the probe costs one extra request, once.
 const nativeUrls = {
   exact: (name) => `${NATIVE_BASE}/v1/chain/${encodeURIComponent(name)}`,
   route: (name) => `${NATIVE_BASE}/v1/chain?route=/v1/chain/${encodeURIComponent(name)}`,
 };
+// Only an answer below 500 settles the form: a 503 while the node restarts says nothing about its routes.
+const settled = (r) => r.status > 0 && r.status < 500;
 let _nativeForm = null;
 async function native(name, params) {
   const opts = { body: typeof params === 'string' ? params : JSON.stringify(params || {}) };
   if (_nativeForm) return request(nativeUrls[_nativeForm](name), opts);
   const a = await request(nativeUrls.exact(name), opts);
-  if (a.status !== 404) { if (a.status) _nativeForm = 'exact'; return a; }
+  if (a.status !== 404) { if (settled(a)) _nativeForm = 'exact'; return a; }
   const b = await request(nativeUrls.route(name), opts);
-  if (b.status && b.status !== 404) { _nativeForm = 'route'; return b; }
+  if (b.status !== 404) { if (settled(b)) _nativeForm = 'route'; return b; }
   return b.json ? b : a; // 404 both ways: an unknown method; prefer the answer that carries a body
 }
 let _rpcId = 0;
