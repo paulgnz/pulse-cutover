@@ -444,6 +444,66 @@ pub fn check(
     Some(json!({"name": CHECK, "ok": ok, "detail": detail}))
 }
 
+/// `pulse-cutover stall-check` (phase 25): a chain-agnostic "head not advancing" check for any operator (validator, API
+/// node, history node), with or without a ceremony journal. Phase 24 showed MetalGo `/ext/health` stays `healthy: true`
+/// while a PulseVM chain is halted (#122: every node refuses to build, no block for minutes), so the only reliable signal
+/// is the head itself. PR #129 nodes build an empty heartbeat block every `empty_block_interval_ms` (default 5 s) on an
+/// idle chain, so a head that has not moved for several intervals is a stall, not an idle chain.
+///
+/// `url`: a PulseVM JSON-RPC endpoint (`…/ext/bc/<BID>/rpc`: `pulsevm.getInfo`) or any nodeos-compatible /v1 base
+/// (`http://host:8888`, `…/ext/bc/<BID>`, the pulse-edge gateway: `/v1/chain/get_info`).
+pub fn fetch_head_any(agent: &ureq::Agent, url: &str) -> Option<TargetHead> {
+    let u = url.trim_end_matches('/');
+    if u.ends_with("/rpc") {
+        return fetch_head(agent, u);
+    }
+    let v: Value = agent
+        .post(&format!("{u}/v1/chain/get_info"))
+        .send_string("{}")
+        .ok()?
+        .into_json()
+        .ok()?;
+    let head = v["head_block_num"]
+        .as_u64()
+        .or_else(|| v["head_block_num"].as_str()?.parse().ok())?;
+    Some(TargetHead {
+        head,
+        head_block_ms: v["head_block_time"].as_str().and_then(parse_block_time_ms),
+        chain_id: v["chain_id"].as_str().map(|s| s.to_ascii_lowercase()),
+    })
+}
+
+/// The stall verdict for one reading. `last_move_ms`: when this observer last saw the head move (watch mode), None
+/// for a one-shot check (then only the head block's own time counts). The newer of the two is the last block. A head
+/// block time in the future is ignored (it cannot vouch for recent production). Ok(detail) = advancing; Err(detail) =
+/// stalled (no new block for more than `max_idle_secs`) or nothing to judge by.
+pub fn stall_verdict(
+    now_ms: u64,
+    h: &TargetHead,
+    last_move_ms: Option<u64>,
+    max_idle_secs: u64,
+) -> Result<String, String> {
+    let block_ms = h.head_block_ms.filter(|b| *b <= now_ms + FUTURE_SKEW_MS);
+    let Some(last) = block_ms.max(last_move_ms) else {
+        return Err(format!(
+            "head {}: no usable head_block_time and the head was not seen moving: cannot tell it is advancing",
+            h.head
+        ));
+    };
+    let idle_ms = now_ms.saturating_sub(last);
+    if idle_ms > max_idle_secs * 1000 {
+        Err(format!(
+            "STALLED: head {} has not advanced for {} s (limit {} s){}",
+            h.head,
+            idle_ms / 1000,
+            max_idle_secs,
+            if block_ms.is_none() && h.head_block_ms.is_some() { "; head block time is in the future (ignored)" } else { "" }
+        ))
+    } else {
+        Ok(format!("advancing: head {}, last block {} s ago", h.head, idle_ms / 1000))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +648,38 @@ mod tests {
             Some(946_684_801_000)
         );
         assert_eq!(parse_block_time_ms("nonsense"), None);
+    }
+
+    #[test]
+    fn stall_verdict_one_shot_uses_the_head_block_time() {
+        let now = 1_000_000_000;
+        let h = |age_s: u64| TargetHead { head: 42, head_block_ms: Some(now - age_s * 1000), chain_id: None };
+        assert!(stall_verdict(now, &h(4), None, 30).is_ok());
+        assert!(stall_verdict(now, &h(30), None, 30).is_ok(), "exactly the limit is not yet a stall");
+        let e = stall_verdict(now, &h(31), None, 30).unwrap_err();
+        assert!(e.starts_with("STALLED: head 42 has not advanced for 31 s (limit 30 s)"), "{e}");
+    }
+
+    #[test]
+    fn stall_verdict_watch_mode_takes_the_newer_of_block_time_and_seen_move() {
+        let now = 1_000_000_000;
+        // Block time old (e.g. a skewed clock on the node), but this observer saw the head move 2 s ago.
+        let h = TargetHead { head: 7, head_block_ms: Some(now - 600_000), chain_id: None };
+        assert!(stall_verdict(now, &h, Some(now - 2_000), 30).is_ok());
+        assert!(stall_verdict(now, &h, Some(now - 40_000), 30).is_err());
+        // No block time at all: watch mode still judges by the seen move; one-shot cannot judge (an error, not "ok").
+        let bare = TargetHead { head: 7, head_block_ms: None, chain_id: None };
+        assert!(stall_verdict(now, &bare, Some(now - 1_000), 30).is_ok());
+        assert!(stall_verdict(now, &bare, None, 30).unwrap_err().contains("cannot tell"));
+    }
+
+    #[test]
+    fn stall_verdict_ignores_a_head_block_time_in_the_future() {
+        let now = 1_000_000_000;
+        let h = TargetHead { head: 9, head_block_ms: Some(now + 3_600_000), chain_id: None };
+        assert!(stall_verdict(now, &h, None, 30).is_err(), "a future block time cannot vouch for production");
+        assert!(stall_verdict(now, &h, Some(now - 1_000), 30).is_ok());
+        let e = stall_verdict(now, &h, Some(now - 60_000), 30).unwrap_err();
+        assert!(e.contains("in the future (ignored)"), "{e}");
     }
 }

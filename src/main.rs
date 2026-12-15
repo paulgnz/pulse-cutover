@@ -28,6 +28,7 @@ read-only, safe anywhere (including production):
   doctor          survey this box (nodeos, nginx/haproxy, disk, ports) + per-mode verdicts
   status          how far the ceremony got, from the journal
   identity        per-node producer identity: the fleet map, this node's config, a schedule's coverage
+  stall-check     is a chain's head advancing? (PulseVM RPC or any /v1 base; exit 1 = stalled; --watch to keep polling)
   scan-contracts  list contracts that reference host functions PulseVM stubs (advisory)
   report          build a sanitized tar.gz to share (keys/tokens auto-redacted)
   beacon          report readiness + ceremony evidence to mission control
@@ -416,9 +417,27 @@ scheduled producer, and says whether THIS node may switch to its own producer_na
 names its producer with its key; restart the node with <chain config>.own.json then).
 Exit 0 = no problem, 1 = a problem (printed).";
 
+const HELP_STALL_CHECK: &str = "\
+pulse-cutover stall-check --url URL [--max-idle-secs 30] [--watch [--interval-secs 5]]
+
+Is the chain's head advancing? Read-only; needs no config or journal, so validators, API nodes and history nodes can
+all run it (cron, a monitoring probe, a terminal during a ceremony). MetalGo's /ext/health stays `healthy: true` while a
+PulseVM chain is halted (every node refusing to build, e.g. a schedule with no running producer), so watch the head.
+
+URL: the PulseVM JSON-RPC endpoint (http://127.0.0.1:9650/ext/bc/<BID>/rpc, pulsevm.getInfo) or any nodeos-compatible
+/v1 base (http://127.0.0.1:8888 for nodeos, http://127.0.0.1:9650/ext/bc/<BID> for the node's native /v1, the
+pulse-edge gateway): /v1/chain/get_info.
+One-shot (default): judged by the head block's own time. Prints `advancing: …` (exit 0), `STALLED: head N has not
+advanced for S s (limit L s)` (exit 1), or the URL did not answer (exit 2).
+--watch: poll every --interval-secs, print one line per poll (UTC time, head, verdict) and keep going; the head is
+also judged by when THIS observer saw it move (a node clock off by minutes does not fake a stall). Ctrl-C to stop.
+--max-idle-secs: PR #129 nodes build an empty block every empty_block_interval_ms (default 5000) on an idle chain,
+so the default 30 s is six heartbeats. Raise it if you set a longer interval. nodeos: 0.5 s blocks.";
+
 fn help_for(cmd: &str) -> Option<&'static str> {
     match cmd {
         "identity" => Some(HELP_IDENTITY),
+        "stall-check" => Some(HELP_STALL_CHECK),
         "run" => Some(HELP_RUN),
         "loop" => Some(HELP_LOOP),
         "status" => Some(HELP_STATUS),
@@ -481,6 +500,7 @@ fn main() {
         "loop" => cmd_loop(&args),
         "status" => cmd_status(&args),
         "identity" => cmd_identity(&args),
+        "stall-check" => cmd_stall_check(&args),
         "verify" => cmd_verify(&args),
         "doctor" => cmd_doctor(&args),
         "scan-contracts" => cmd_scan(&args),
@@ -1259,6 +1279,72 @@ fn print_drill_status(cfg: &pulse_cutover::config::Config) {
                 }
             );
         }
+    }
+}
+
+/// `stall-check` (phase 25): head advancing or not, for any operator. Exit 0 advancing, 1 stalled, 2 no answer.
+fn cmd_stall_check(args: &[String]) -> Result<(), String> {
+    use pulse_cutover::live_watch::{fetch_head_any, stall_verdict};
+    let url = arg(args, "--url").ok_or("stall-check needs --url (PulseVM …/rpc or a /v1 base)")?;
+    let num = |name: &str, d: u64| -> Result<u64, String> {
+        match arg(args, name) {
+            Some(v) => v.parse::<u64>().map_err(|_| format!("{name} {v:?} is not a whole number")),
+            None => Ok(d),
+        }
+    };
+    let max_idle = num("--max-idle-secs", 30)?;
+    let interval = num("--interval-secs", 5)?.max(1);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    if !flag(args, "--watch") {
+        let Some(h) = fetch_head_any(&agent, &url) else {
+            println!("NO ANSWER: {url} did not return a head (get_info)");
+            std::process::exit(2);
+        };
+        match stall_verdict(now(), &h, None, max_idle) {
+            Ok(d) => {
+                println!("{d}");
+                return Ok(());
+            }
+            Err(d) => {
+                println!("{d}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let (mut max_head, mut moved): (Option<u64>, Option<u64>) = (None, None);
+    loop {
+        let t = now();
+        let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(t as i64)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .unwrap_or_default();
+        match fetch_head_any(&agent, &url) {
+            None => println!("{stamp} NO ANSWER from {url}"),
+            Some(h) => {
+                if max_head.is_some_and(|m| h.head < m) {
+                    println!("{stamp} head went BACKWARDS: {} after {} (another chain or a rollback)", h.head, max_head.unwrap_or(0));
+                }
+                if max_head.is_none_or(|m| h.head > m) {
+                    if max_head.is_some() {
+                        moved = Some(t);
+                    }
+                    max_head = Some(h.head);
+                }
+                match stall_verdict(t, &h, moved, max_idle) {
+                    Ok(d) | Err(d) => println!("{stamp} {d}"),
+                }
+            }
+        }
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(interval));
     }
 }
 
