@@ -7109,12 +7109,15 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                     .halt_ceremony
                     .as_ref()
                     .and_then(|hc| hc.schedule_sha256.as_deref()),
+                self.cfg.producer_identity.as_ref(),
             ) {
                 Ok(a) => {
                     boot = json!({
                         "manifest": a.manifest.display().to_string(),
                         "genesis": a.genesis.display().to_string(),
                         "chain_config": a.chain_config.display().to_string(),
+                        "producer_identity": self.cfg.producer_identity.as_ref().map(|p| p.mode.as_str()).unwrap_or("shared (legacy)"),
+                        "own_chain_config": a.own_chain_config.as_ref().map(|(p, sha)| json!({"path": p.display().to_string(), "sha256": sha})),
                         "source_block_bytes": a.source_block_bytes,
                         "source_block_receipts": a.source_block_receipts,
                         "anchor": "full packed source cut block (all receipts); computed id == cut block id",
@@ -7432,6 +7435,14 @@ impl<'a, O: ChainOps> Machine<'a, O> {
                 Some(p) => read(p, "upstream.chain_config_base")?,
                 None => json!({}),
             };
+            if let Some(pi) = self
+                .cfg
+                .producer_identity
+                .as_ref()
+                .filter(|p| p.mode == crate::identity::IdentityMode::PerNode)
+            {
+                return self.per_node_identity_check(pi, &initial, &cc);
+            }
             let producer = cc["producer_name"].as_str().ok_or(
                 "upstream.chain_config_base has no producer_name: cannot tell which producer this node signs as                  (the migrated chain re-elects producers from eosio/producers at the first onblock)")?;
             let signing = match cc["producer_key"].as_str() {
@@ -7454,6 +7465,47 @@ impl<'a, O: ChainOps> Machine<'a, O> {
             })?;
             crate::keys::check_registered_producer_key(row.as_ref(), producer, &signing)
         })())
+    }
+
+    /// Per-node identity (src/identity.rs) at ARM and before ignition: the genesis key is the genesis producer's, the
+    /// chain config base is this node's own identity, the source's active schedule maps one-to-one onto the fleet's
+    /// nodes with the scheduled keys, and the source registers both this node's key and the genesis key.
+    fn per_node_identity_check(
+        &self,
+        pi: &crate::identity::ProducerIdentity,
+        initial: &[u8; 33],
+        cc: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi.check_genesis_key(initial)?;
+        let base = cc.as_object().cloned().unwrap_or_default();
+        pi.check_base(&base)?;
+        let sched = self
+            .ops
+            .source_producer_schedule()
+            .map_err(|e| format!("per-node identity: cannot read the source's get_producer_schedule: {e}"))?
+            .ok_or("per-node identity: the source did not answer get_producer_schedule")?;
+        let active = crate::halt::PinnedSchedule::from_active(&sched["active"])
+            .map_err(|e| format!("per-node identity: source active schedule: {e}"))?;
+        let coverage = pi
+            .check_schedule(&active.producers)
+            .map_err(|e| format!("per-node identity vs the source's active schedule v{}: {e}", active.version))?;
+        let registered = |producer: &str, key: &[u8; 33]| -> Result<serde_json::Value, String> {
+            let row = self.ops.source_producer(producer).map_err(|e| {
+                format!("cannot read eosio/producers for {producer} on the source: {e}")
+            })?;
+            crate::keys::check_registered_producer_key(row.as_ref(), producer, key)
+        };
+        let genesis = registered(&pi.genesis_producer, initial)?;
+        let me = pi.this().ok_or("producer_identity.this_node is not in producer_identity.nodes")?;
+        let own = match (me.producer.as_deref(), me.signing_key.as_deref()) {
+            (Some(p), Some(k)) if p != pi.genesis_producer => {
+                Some(registered(p, &crate::keys::parse_public_k1(k)?)?)
+            }
+            _ => None,
+        };
+        Ok(json!({"identity": "per-node", "node": me.node, "producer": me.producer,
+                  "genesis_producer": pi.genesis_producer, "genesis_registered": genesis, "own_registered": own,
+                  "source_schedule_version": active.version, "coverage": coverage}))
     }
 
     /// Where the upstream ignition will put this node's signing key (the chain config built from

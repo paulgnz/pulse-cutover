@@ -1359,7 +1359,10 @@ pub fn ignite_pending_reasons() -> Vec<&'static str> {
          out of CPU within seconds of the cut)",
         "every producer must sign with its own registered key (#107: the migrated system \
          contract re-elects producers at the first onblock and a node whose key differs \
-         stops producing; rehearsals shared one key)",
+         stops producing). PulseVM seeds schedule v0 with each node's OWN producer_name, so \
+         nodes cannot boot under their own names: [producer_identity] per-node boots every \
+         node as genesis_producer and each node switches to its own name by a restart once \
+         the elected schedule is active (src/identity.rs; one restart per validator)",
         "a fleet-wide commit point: the target must not produce or admit transactions until \
          a fleet-signed COMMIT exists (#113, sealed start; docs/DESIGN-authority-boundary.md), \
          or a partial abort can leave two writable chains",
@@ -1712,6 +1715,9 @@ pub struct BootArtifacts {
     pub genesis_sha256: String,
     pub chain_config: PathBuf,
     pub chain_config_sha256: String,
+    /// Per-node identity: the config this node switches to (its own producer_name) once the successor's active
+    /// schedule names its producer. None = shared identity, the genesis producer, or a validator without a producer.
+    pub own_chain_config: Option<(PathBuf, String)>,
     pub source_block_bytes: usize,
     pub source_block_receipts: usize,
 }
@@ -1724,6 +1730,11 @@ pub fn boot_paths(up: &Upstream, cut_height: u64) -> (PathBuf, PathBuf, PathBuf)
             .join(format!("migration-genesis-{cut_height}.json")),
         up.work_dir.join(format!("chain-config-{cut_height}.json")),
     )
+}
+
+/// `chain-config-<h>.json` -> `chain-config-<h>.own.json`: per-node identity's post-switch config.
+pub fn own_config_path(boot: &Path) -> PathBuf {
+    boot.with_extension("own.json")
 }
 
 fn read_json_object(path: &Path, what: &str) -> Result<serde_json::Map<String, Value>, String> {
@@ -1763,6 +1774,7 @@ pub fn build_boot_artifacts(
     cut_block_id: &str,
     chain_id: &str,
     halt_schedule_pin: Option<&str>,
+    identity: Option<&crate::identity::ProducerIdentity>,
 ) -> Result<BootArtifacts, String> {
     let packed = pack_signed_block(source_block)
         .map_err(|e| format!("cannot pack the source cut block: {e}"))?;
@@ -1844,10 +1856,29 @@ pub fn build_boot_artifacts(
             json!(outcome.checkpoint_sha256),
         );
     }
+    // Per-node identity (src/identity.rs): every validator BOOTS naming genesis_producer (PulseVM seeds schedule v0 with
+    // the node's producer_name) and keeps its own producer_key; the own-name config is written beside it for the
+    // switch after the schedule change.
+    let (cc, own) = match identity {
+        Some(pi) => {
+            pi.check_base(&cc)?;
+            pi.boot_configs(&cc)
+        }
+        None => (cc, None),
+    };
     // Per-node: chain_config_base usually carries this node's producer_key. Written 0600 from
     // creation, only into a directory nobody else can write (secrets::write_file).
     let cc = Value::Object(cc);
     let chain_config_sha256 = write_json(&config_path, &cc, crate::secrets::has_private_key(&cc))?;
+    let own_chain_config = match own {
+        Some(own) => {
+            let own = Value::Object(own);
+            let path = own_config_path(&config_path);
+            let sha = write_json(&path, &own, crate::secrets::has_private_key(&own))?;
+            Some((path, sha))
+        }
+        None => None,
+    };
     Ok(BootArtifacts {
         manifest: manifest_path,
         manifest_sha256,
@@ -1855,6 +1886,7 @@ pub fn build_boot_artifacts(
         genesis_sha256,
         chain_config: config_path,
         chain_config_sha256,
+        own_chain_config,
         source_block_bytes: packed.bytes.len(),
         source_block_receipts: packed.receipts,
     })

@@ -598,9 +598,14 @@ impl ChainOps for World {
         Ok(b)
     }
     fn source_producer(&self, producer: &str) -> Result<Option<Value>, String> {
-        Ok((producer == "bp1").then(|| {
-            json!({"owner": "bp1", "is_active": 1, "total_votes": "1.0",
-                "producer_key": pulse_cutover::keys::format_legacy_public(&producer_pub()), "url": "", "location": 0})
+        if producer == "bp1" {
+            return Ok(Some(json!({"owner": "bp1", "is_active": 1, "total_votes": "1.0",
+                "producer_key": pulse_cutover::keys::format_legacy_public(&producer_pub()), "url": "", "location": 0})));
+        }
+        // Per-node identity tests: bp2..bp4 are registered with their schedule keys.
+        Ok(PRODUCERS[1..].contains(&producer).then(|| {
+            json!({"owner": producer, "is_active": 1, "total_votes": "1.0", "producer_key": producer_key(producer),
+                "url": "", "location": 0})
         }))
     }
     fn source_table_rows(&self, code: &str, table: &str) -> Result<Vec<Value>, String> {
@@ -3443,4 +3448,122 @@ fn halt_the_first_audit_must_reach_p() {
         "{st}"
     );
     assert!(transition(&cfg, "SNAPSHOTTED").is_none());
+}
+
+/// Per-node identity: genesis producer bp2 (its key is the genesis initial_key), this node n3 signs as bp3 with its own
+/// key. The boot config names bp2 with bp3's key; the switch config names bp3.
+fn per_node(dir: &Path, nodes: &str) -> Config {
+    let cfg_extra = format!(
+        "[producer_identity]\ngenesis_producer = \"bp2\"\nthis_node = \"n3\"\n{nodes}"
+    );
+    let cfg = config(dir, &cfg_extra);
+    std::fs::write(
+        dir.join("genesis-base.json"),
+        json!({"initial_timestamp": "2020-04-22T17:00:00", "initial_key": producer_key("bp2"),
+            "initial_configuration": {"max_block_cpu_usage": 200000}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("chain-config-base.json"),
+        json!({"system_account": "eosio", "producer_name": "bp3",
+            "producer_key": pulse_cutover::keys::format_private_k1(&producer_secret("bp3"))})
+        .to_string(),
+    )
+    .unwrap();
+    cfg
+}
+
+fn node_entries(producers: &[(&str, Option<&str>)]) -> String {
+    producers
+        .iter()
+        .map(|(n, p)| match p {
+            Some(p) => format!(
+                "[[producer_identity.nodes]]\nnode = \"{n}\"\nproducer = \"{p}\"\nsigning_key = \"{}\"\n",
+                producer_key(p)
+            ),
+            None => format!("[[producer_identity.nodes]]\nnode = \"{n}\"\n"),
+        })
+        .collect()
+}
+
+#[test]
+fn per_node_identity_boots_as_the_genesis_producer_and_writes_the_own_config() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let nodes = node_entries(&[
+        ("n1", Some("bp1")),
+        ("n2", Some("bp2")),
+        ("n3", Some("bp3")),
+        ("n4", Some("bp4")),
+        ("n5", None),
+    ]);
+    let cfg = per_node(dir.path(), &nodes);
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_eq!(run(&cfg, &w), Ok(State::Live), "{}", error_message(&cfg));
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("upstream-work").join(name)).unwrap()).unwrap()
+    };
+    let boot = read(&format!("chain-config-{H}.json"));
+    assert_eq!(boot["producer_name"], "bp2", "every node boots naming the genesis producer");
+    let own = read(&format!("chain-config-{H}.own.json"));
+    assert_eq!(own["producer_name"], "bp3");
+    assert_eq!(boot["producer_key"], own["producer_key"], "the node keeps its own key");
+    let key_pub = pulse_cutover::keys::public_of_private_k1(own["producer_key"].as_str().unwrap()).unwrap();
+    assert_eq!(pulse_cutover::keys::format_public_k1(&key_pub), producer_key("bp3"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join(format!("upstream-work/chain-config-{H}.own.json")))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "the own config holds the private key: 0600");
+    }
+    let evidence: Vec<Value> = entries(&cfg)
+        .into_iter()
+        .filter(|e| e["data"]["producer_key_check"]["identity"] == "per-node")
+        .collect();
+    assert!(!evidence.is_empty(), "the per-node check is journaled");
+    assert_eq!(evidence[0]["data"]["producer_key_check"]["coverage"]["validators_not_scheduled"][0]["node"], "n5");
+}
+
+#[test]
+fn per_node_identity_refuses_to_arm_when_a_scheduled_producer_has_no_node() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let nodes = node_entries(&[("n1", Some("bp1")), ("n2", Some("bp2")), ("n3", Some("bp3")), ("n5", None)]);
+    let cfg = per_node(dir.path(), &nodes);
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_ne!(run(&cfg, &w), Ok(State::Live));
+    let msg = entries(&cfg)
+        .iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(msg.contains("scheduled producer bp4 has no validator node"), "{msg}");
+    assert!(!dir.path().join(format!("upstream-work/chain-config-{H}.json")).exists(), "nothing written");
+}
+
+#[test]
+fn per_node_identity_refuses_a_base_that_is_not_this_nodes_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_tools(dir.path());
+    let nodes = node_entries(&[("n1", Some("bp1")), ("n2", Some("bp2")), ("n3", Some("bp3")), ("n4", Some("bp4"))]);
+    let cfg = per_node(dir.path(), &nodes);
+    // The legacy shape: the base names the genesis producer instead of this node's own producer.
+    std::fs::write(
+        dir.path().join("chain-config-base.json"),
+        json!({"producer_name": "bp2", "producer_key": pulse_cutover::keys::format_private_k1(&producer_secret("bp3"))})
+            .to_string(),
+    )
+    .unwrap();
+    let w = World::new(dir.path());
+    drop_confirmations(&w, &["bp1", "bp2", "bp3"]);
+    assert_ne!(run(&cfg, &w), Ok(State::Live));
+    let msg = entries(&cfg).iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(msg.contains("per-node identity: upstream.chain_config_base producer_name is Some(\\\"bp2\\\")"), "{msg}");
+    assert!(!msg.contains("PVT_K1_"), "no private key in the journal");
 }
