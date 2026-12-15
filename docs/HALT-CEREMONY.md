@@ -253,6 +253,77 @@ id; at the deadline it halts and names the other ids it saw ("every host must cr
 rehearsal where one host runs `create_chain_cmd`, the others' `create_chain_cmd` must print that same
 `BLOCKCHAIN_ID=` (for example by looking the chain up instead of creating one).
 
+## Per-node producer identity (`[producer_identity]`)
+
+On the successor every validator signs as its OWN producer with its OWN key. PulseVM does not let a node boot that
+way directly, so the kit does it in two steps. What PulseVM does (PR #129, `controller.rs`):
+
+- A node's identity is its chain config: `producer_name` and `producer_key`. Both are per node; nothing else.
+- At a migration restore the node seeds schedule v0 with ONE entry: its own `producer_name` with the genesis
+  `initial_key`. The source schedule at H is checked by the restore gate, not installed. Nodes that boot with
+  different names therefore seed different schedules and reject each other's blocks ("block producer X is not in the
+  active schedule").
+- A node builds only when its `producer_name` is in the active schedule with its own key; otherwise every build
+  attempt fails with "node key is not the active schedule key for producer X; refusing to produce". There are no
+  production slots: any scheduled producer may sign any block, and MetalGo's proposer windows decide which validator
+  tries. A validator that cannot build loses the window it was given; the block waits for a validator that can.
+
+The procedure:
+
+1. **Pick the genesis producer**: one real producer that is in the source schedule. Its registered block-signing key
+   is the migration genesis `initial_key`. Its node keeps its name for good.
+2. **Every validator boots naming the genesis producer**, with its own key. The agent does this: the chain config base
+   holds THIS node's own identity (`producer_name` = its producer, `producer_key` = its key, 0600) and the agent writes
+   `chain-config-<H>.json` with `producer_name = genesis_producer` and that key. Until the schedule changes only the
+   genesis producer's node can build; the others verify and vote. A validator without a producer boots the same way.
+3. **The schedule changes on chain** to the producers with their own keys (the migrated system contract's election,
+   or a privileged `setprods`).
+4. **Each other node switches** once that schedule is ACTIVE: stop the node, install `chain-config-<H>.own.json`
+   (written by the agent next to the boot config: the same file with this node's own `producer_name`) as its chain
+   config, start it. On restart the node rebuilds the schedule from its accepted block log, so the boot name no
+   longer matters. Switch one node at a time and wait until it has rejoined. Never switch before the schedule is
+   active: a node restarted with its own name while v0 is still active rejects the genesis producer's blocks.
+   `pulse-cutover identity --config <cfg> --schedule <get_producer_schedule answer>` says READY or NOT YET.
+5. A node that must later re-sync from H (a new disk, not a restart) replays the v0 blocks: it must boot with
+   `producer_name = genesis_producer` again, then switch, or join by state sync.
+
+The section, the same node list on every validator (public keys only):
+
+```toml
+[producer_identity]
+mode = "per-node"                 # the default; "shared" = the older rehearsal form, refused for XPR mainnet
+genesis_producer = "bpa"          # registered key = genesis initial_key
+this_node = "node2"               # which entry is this agent's node
+[[producer_identity.nodes]]
+node = "node1"
+producer = "bpa"
+signing_key = "PUB_K1_..."        # or EOS..., the key the source schedule names
+[[producer_identity.nodes]]
+node = "node2"
+producer = "bpb"
+signing_key = "PUB_K1_..."
+[[producer_identity.nodes]]
+node = "node9"                    # a validator with no producer
+```
+
+Checked at config load: every node, producer and key appears once (two nodes as one producer, or two producers on one
+key, is a shared identity and is refused); `genesis_producer` and `this_node` are in the list. Checked at ARM and again
+before ignition: `initial_key` is the genesis producer's key; the chain config base is this node's own identity; every
+producer in the source's active schedule runs on exactly one node with the scheduled key, and the genesis producer is
+scheduled; the source's `eosio/producers` registers this node's key and the genesis key. Validators with no scheduled
+producer are listed in the evidence. `pulse-cutover identity` runs the same checks by hand.
+
+Operational consequences:
+
+- Until step 4 only the genesis producer's node builds. Every block waits for a proposer window that MetalGo gives
+  to that node, so blocks come far less often than with every node able to build; with N equal-weight validators
+  expect roughly N proposer windows (5 s each) per block in the worst case. Keep this phase short: change the
+  schedule right after LIVE and switch the nodes promptly.
+- After step 4 a validator whose producer is not scheduled (a standby, or a validator voted out) keeps being given
+  proposer windows and loses each one. More such validators mean more slow blocks.
+- If the schedule names no producer that any running node signs for, nobody can build and the chain stops (upstream
+  #122). A producer voted in with no validator behind it never signs.
+
 ## Configuration
 
 | Key | Default | Meaning |
