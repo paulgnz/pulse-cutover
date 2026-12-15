@@ -322,7 +322,13 @@ Operational consequences:
 - After step 4 a validator whose producer is not scheduled (a standby, or a validator voted out) keeps being given
   proposer windows and loses each one. More such validators mean more slow blocks.
 - If the schedule names no producer that any running node signs for, nobody can build and the chain stops (upstream
-  #122). A producer voted in with no validator behind it never signs.
+  #122). A producer voted in with no validator behind it never signs. The block after the one that publishes a new
+  schedule must be signed by a member of that new schedule, so the stop happens right there; keep at least one producer
+  whose node is ALREADY running under that name in every new schedule (for the first change: the genesis producer).
+- That stop is quiet: every node logs "refusing to produce" on each attempt, but MetalGo's health endpoint stays
+  healthy (no block is processing). Alert on head height not advancing, not on health.
+- Two nodes configured as the same producer with the same key both build and nothing on chain objects; only the
+  config check above catches it.
 
 ## Configuration
 
