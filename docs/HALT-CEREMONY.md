@@ -291,7 +291,7 @@ The section, the same node list on every validator (public keys only):
 
 ```toml
 [producer_identity]
-mode = "per-node"                 # the default; "shared" = the older rehearsal form, refused for XPR mainnet
+mode = "per-node"                 # the default inside this section; "shared" = the older rehearsal form, refused for XPR mainnet
 genesis_producer = "bpa"          # registered key = genesis initial_key
 this_node = "node2"               # which entry is this agent's node
 [[producer_identity.nodes]]
@@ -305,6 +305,9 @@ signing_key = "PUB_K1_..."
 [[producer_identity.nodes]]
 node = "node9"                    # a validator with no producer
 ```
+
+Without a `[producer_identity]` section the agent uses the legacy shared identity (every validator signs as the chain
+config base's `producer_name` with the genesis key): add the section on every validator.
 
 Checked at config load: every node, producer and key appears once (two nodes as one producer, or two producers on one
 key, is a shared identity and is refused); `genesis_producer` and `this_node` are in the list. Checked at ARM and again
@@ -326,7 +329,11 @@ Operational consequences:
   schedule must be signed by a member of that new schedule, so the stop happens right there; keep at least one producer
   whose node is ALREADY running under that name in every new schedule (for the first change: the genesis producer).
 - That stop is quiet: every node logs "refusing to produce" on each attempt, but MetalGo's health endpoint stays
-  healthy (no block is processing). Alert on head height not advancing, not on health.
+  healthy (no block is processing). Alert on head height not advancing, not on health:
+  `pulse-cutover stall-check --url http://127.0.0.1:9650/ext/bc/<BID>/rpc --max-idle-secs 30` exits 1 with
+  `STALLED: head N has not advanced for S s` (run it from cron or a monitoring probe; `--watch` keeps polling). It needs
+  no config or journal, so API and history nodes can run it too. After LIVE, `pulse-cutover status` also reports
+  `target_live: FAILING (no new block for S s …)` once `target.post_live_max_idle_secs` (default 60) passes.
 - Two nodes configured as the same producer with the same key both build and nothing on chain objects; only the
   config check above catches it.
 
@@ -730,6 +737,21 @@ behind it.
 | any abort before the freeze (declaration not finalized or of another digest, chain, H or schedule version; the live schedule no longer hashes to the published pin; a preflight refusal), or an agent stopped while ARMED and then rolled back | stops the voter; ABORTED with nothing frozen or locked. If the voter cannot be confirmed stopped, the operator `rollback` changes nothing else, is not reported done and stays pending (`run` refuses); the agent's own abort records its rollback as incomplete | stop every voter (all hosts; by hand if `voter_stop_cmd` failed, then re-run `rollback`); a new event, with `init` and the votes earlier (a changed schedule: the recovery above) |
 | any failure after the freeze, before chain creation (pause timeout, snapshot timeout, source unreachable, signed abort, a transaction in H+1 … paused head, conversion, voter feed or check, fleet gate) | stops the voter; STRANDED, lock and edge freeze held and re-asserted until the agent is stopped | (1) confirm the voter is stopped (`voter_stopped_cmd`, or `systemctl is-active`); (2) stop the agent (`cutover.sh abort`: it stops it, its plain rollback refuses and prints these steps); (3) `./cutover.sh abort --force-stranded --i-understand`: resumes the producer, restores its whitelist and reopens writes, whatever hooks are configured (journaled) |
 | after chain creation (capture incomplete or stale, voter check or no signature, no confirmation quorum, a manifest command fails) | HALTED, lock held and re-asserted until the agent is stopped; ignition never started; the voter is not stopped (an `unhalt` may continue the round) | to continue: stop the lock-holding agent (SIGTERM, or `cutover.sh abort`, whose rollback then refuses), fix the cause, `pulse-cutover unhalt --config … --i-understand`, `run` again (the voter feeds and chain creation are not repeated). To abandon, after a fleet-wide decision: stop the voter, then `./cutover.sh abort --force-after-ignite --force-stranded --i-understand` (both flags: chain creation counts as "ignition may have started"; it fences this box's target first) |
+
+**Use the ceremony's own config for every command here.** `await` derives `ceremony-<event id>.toml` (in the journal's
+directory) and the journal is bound to that file's `[halt_ceremony]`; the base config has no stop height or digest, so
+`cutover.sh`, `rollback`, `unhalt` and `status` with the base config are refused ("this journal armed with
+halt_ceremony = … but the config says …"). Point `cutover.sh` at it:
+`PULSE_CUTOVER_CONFIG=<journal dir>/ceremony-<event id>.toml ./cutover.sh abort …`, and pass the same file as
+`--config` to `pulse-cutover`.
+
+**Close the event on mission control after every round, whatever its end.** The relay keeps the event active until
+the coordinator signs `complete` (the event ran: armed, and the fleet went past chain creation; the relay counts a
+HALTED report as that) or `abort` (published and never armed, or armed and stopped before chain creation). Until then
+the next `coord.mjs event` is refused with 409 "event … is active"; the 409 names which of the two the relay will take
+and the exact `coord.mjs` line (`close_with`, `close_cmd`). A plain `abort` is refused for an event that went forward
+(an abort is a veto, and agents never honour it after their own ignition): sign `complete` for a HALTED-after-creation
+round, not `abort --after-creation yes`.
 
 Once the agent has exited (a signal, `cutover.sh abort`), **nothing re-asserts the lock**: a nodeos restart then
 drops it. A `run` on such a journal re-asserts it first; on a journal with a rollback still pending (for example a
