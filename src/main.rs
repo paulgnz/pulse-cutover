@@ -27,6 +27,7 @@ usage: pulse-cutover <command> [options]   (pulse-cutover <command> --help for e
 read-only, safe anywhere (including production):
   doctor          survey this box (nodeos, nginx/haproxy, disk, ports) + per-mode verdicts
   status          how far the ceremony got, from the journal
+  identity        per-node producer identity: the fleet map, this node's config, a schedule's coverage
   scan-contracts  list contracts that reference host functions PulseVM stubs (advisory)
   report          build a sanitized tar.gz to share (keys/tokens auto-redacted)
   beacon          report readiness + ceremony evidence to mission control
@@ -401,8 +402,23 @@ Exit 0 = merged with a quorum, 3 = short of the quorum (still written when anyth
 
 A network coordinator source (the voter's coordinator_url endpoints) is NOT implemented: drop the files by hand.";
 
+const HELP_IDENTITY: &str = "\
+pulse-cutover identity --config ceremony.toml [--schedule FILE]
+
+Per-node producer identity ([producer_identity], docs/HALT-CEREMONY.md \"Per-node producer identity\"). Checks, without
+touching any chain: the fleet map (every node once, every producer on one node, every key once); that the genesis
+initial_key (upstream.genesis_base) is genesis_producer's key; that upstream.chain_config_base is THIS node's own identity
+(producer_name, and producer_key's public key = this node's signing_key). Prints public keys only.
+
+--schedule FILE: a get_producer_schedule answer (the source's before the cut, or the successor's after a schedule
+change). Checks that every scheduled producer runs on exactly one node with the scheduled key, lists validators with no
+scheduled producer, and says whether THIS node may switch to its own producer_name now (only once the ACTIVE schedule
+names its producer with its key; restart the node with <chain config>.own.json then).
+Exit 0 = no problem, 1 = a problem (printed).";
+
 fn help_for(cmd: &str) -> Option<&'static str> {
     match cmd {
+        "identity" => Some(HELP_IDENTITY),
         "run" => Some(HELP_RUN),
         "loop" => Some(HELP_LOOP),
         "status" => Some(HELP_STATUS),
@@ -464,6 +480,7 @@ fn main() {
         "run" => cmd_run(&args),
         "loop" => cmd_loop(&args),
         "status" => cmd_status(&args),
+        "identity" => cmd_identity(&args),
         "verify" => cmd_verify(&args),
         "doctor" => cmd_doctor(&args),
         "scan-contracts" => cmd_scan(&args),
@@ -1242,6 +1259,91 @@ fn print_drill_status(cfg: &pulse_cutover::config::Config) {
                 }
             );
         }
+    }
+}
+
+fn cmd_identity(args: &[String]) -> Result<(), String> {
+    use pulse_cutover::identity::IdentityMode;
+    let cfg = load_config(args)?;
+    let Some(pi) = cfg.producer_identity.as_ref() else {
+        println!("producer_identity: not set (legacy shared identity: every node signs as the chain config base's \
+                  producer_name with the genesis key)");
+        return Ok(());
+    };
+    println!(
+        "producer_identity: mode {}, genesis_producer {}, this_node {}, {} node(s)",
+        pi.mode.as_str(),
+        pi.genesis_producer,
+        pi.this_node.as_deref().unwrap_or("-"),
+        pi.nodes.len()
+    );
+    for n in &pi.nodes {
+        println!(
+            "  node {:<16} producer {:<13} key {}",
+            n.node,
+            n.producer.as_deref().unwrap_or("(none)"),
+            n.signing_key.as_deref().unwrap_or("-")
+        );
+    }
+    let mut problems = vec![];
+    let read = |p: &std::path::Path| -> Result<serde_json::Value, String> {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        serde_json::from_str(&t).map_err(|e| format!("{} is not JSON: {e}", p.display()))
+    };
+    if let Some(up) = cfg.upstream.as_ref() {
+        if let Some(g) = up.genesis_base.as_deref() {
+            match read(g).and_then(|g| {
+                let k = g["initial_key"].as_str().ok_or("genesis_base has no initial_key")?.to_string();
+                pulse_cutover::keys::parse_public_k1(&k)
+            }) {
+                Ok(k) => match pi.check_genesis_key(&k) {
+                    Ok(()) => println!("genesis initial_key: {} = {}'s key: ok", pulse_cutover::keys::format_public_k1(&k), pi.genesis_producer),
+                    Err(e) => problems.push(e),
+                },
+                Err(e) => problems.push(format!("upstream.genesis_base: {e}")),
+            }
+        }
+        if let Some(b) = up.chain_config_base.as_deref() {
+            match read(b) {
+                Ok(v) => match pi.check_base(&v.as_object().cloned().unwrap_or_default()) {
+                    Ok(()) => println!("chain config base: this node's own identity: ok"),
+                    Err(e) => problems.push(e),
+                },
+                Err(e) => problems.push(format!("upstream.chain_config_base: {e}")),
+            }
+        }
+    }
+    if let Some(f) = arg(args, "--schedule") {
+        let v = read(std::path::Path::new(&f))?;
+        let active = pulse_cutover::halt::PinnedSchedule::from_active(&v["active"])?;
+        println!(
+            "schedule v{}: {}",
+            active.version,
+            active.producers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        if v["pending"].is_object() || v["proposed"].is_object() {
+            println!("note: a schedule change is pending or proposed; the switch waits for the ACTIVE one");
+        }
+        match pi.check_schedule(&active.producers) {
+            Ok(ev) => println!("coverage: ok {ev}"),
+            Err(e) => problems.push(e),
+        }
+        if pi.mode == IdentityMode::PerNode {
+            match pi.switch_ready(&active.producers) {
+                Ok(Some(p)) => println!("switch: READY: restart this node with producer_name = {p} (the agent's <chain config>.own.json)"),
+                Ok(None) => println!("switch: nothing to do (this node keeps producer_name = {})", pi.genesis_producer),
+                Err(e) => println!("switch: NOT YET: {e}"),
+            }
+        }
+    }
+    if problems.is_empty() {
+        println!("identity: no problem");
+        Ok(())
+    } else {
+        for p in &problems {
+            println!("PROBLEM: {p}");
+        }
+        Err(format!("{} identity problem(s)", problems.len()))
     }
 }
 
