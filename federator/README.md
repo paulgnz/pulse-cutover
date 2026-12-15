@@ -115,6 +115,38 @@ There is no fallback to unlimited legacy history. `ALLOW_NO_BOUNDARY=1` restores
 legacy-only answer **only until the first boundary file is seen** (staging; before the flip the
 public `/v2` points at the passthrough port anyway).
 
+## Running Hyperion through a cutover (operator checklist)
+
+Measured on a 5-validator rehearsal (PulseVM PR #129, hyperion-rs with its PR #1, Elasticsearch 8.17). Each line is
+something an operator has to do or know; none of it is automatic.
+
+- **Legacy side.** Your existing Hyperion keeps indexing the source chain up to and past H (the paused burn-off blocks
+  H+1 … P are indexed too). That is fine: the router drops legacy rows above the cut and checks the legacy block at H.
+  The legacy `/v2/health` must report the source chain_id.
+- **New side.** Start a second indexer on the NEW chain from **cut + 1** (`start_block = H + 1`, the PulseVM node's
+  state-history websocket, `[chain] api = "pulsevm"`, its own index prefix). At the first block the node sends the full
+  state as deltas for every table. In the rehearsal the first post-cut action was served 19 s after LIVE (the block
+  itself came 17 s after LIVE, the first-producer era is slow); the index then stayed 0-3 blocks behind the head,
+  also under ~7.5 tx/s.
+- **The indexer exits when its state-history socket drops** (a node or nodeos restart: "Connection reset without
+  closing handshake") and does not reconnect. Run it under systemd with `Restart=on-failure`, and after the first
+  start use `start_block = 0`: it then resumes from its own progress checkpoint instead of re-indexing from the
+  configured block.
+- **Boundary file.** The agent writes it at LIVE when `ceremony.boundary_path` is set. Start this router with
+  `CHAIN_URL` at the new chain (the edge gateway or the node's `/v1`). Until the file exists every history call is a
+  503 (fail closed).
+- **What crosses the seam:** `get_actions` (one timeline, pagination across the cut, `total` = legacy + new),
+  `get_transaction` for pre-cut and post-cut ids, `/v1/history/get_actions` and `get_transaction`, and
+  `/v2/state/get_account` / `get_tokens` (values read from the new chain). **`get_deltas` does not:** the router asks
+  the new index first and falls back to legacy only when the new index fails, so after the cut it returns post-cut
+  deltas only. Pre-cut deltas stay reachable on the legacy archive directly.
+- **Health does not show a stalled chain.** While the new chain was halted for 150 s, hyperion's `/v2/health` and this
+  router's both stayed OK. Watch the head instead (`pulse-cutover stall-check --url <chain /v1 or node rpc>`).
+- **Return to the old chain.** Point `/v2` back at the legacy archive, stop the new indexer, and **remove the boundary
+  file** (the agent leaves it in place). Park or delete the new index: its block numbers above H collide with the
+  resumed source chain's. A router left running against an unreachable chain keeps its last verification; against the
+  resumed source it now refuses the boundary (target chain_id mismatch).
+
 ## Ports
 
 - `PORT` (7010): the federating router — the ceremony's /v2 flip points here.
