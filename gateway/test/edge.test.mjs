@@ -114,6 +114,11 @@ function mockNode(req, res, body, mode = 'route') {
       if (p.packed_trx === 'expired') return json(res, 500, leapTxErr(3040005, 'expired_tx_exception', 'Expired Transaction', 'expired transaction abc', 'producer_plugin.cpp', 877, 'process_incoming_transaction_async'));
       return json(res, 200, { transaction_id: createHash('sha256').update(Buffer.from(p.packed_trx, 'hex')).digest('hex') });
     case 'get_currency_balance': return json(res, 202, '["1.0000 XPR"]'); // odd status on purpose: pass-through must keep it
+    case 'get_transaction_status':
+      return json(res, 200, { state: 'IN_BLOCK', block_number: 101, block_id: BLOCK_ID, head_number: 101, id: p.id, mock_echo: true });
+    case 'get_code':   // PR #129 nodes only (the v1.0.0 mock has no such route)
+      if (mode !== 'exact') return json(res, 404, nodeosErr('Not found'));
+      return json(res, 200, { account_name: p.account_name, code_hash: '0'.repeat(64), wast: '', wasm: '0061736d', abi: null });
     default: return json(res, 404, nodeosErr('Not found'));
   }
 }
@@ -567,7 +572,7 @@ test('upstream-only endpoints: nodeos-shaped 501 naming upstream', async () => {
   }
 });
 test('push_block and unknown endpoints: nodeos-style 404', async () => {
-  for (const n of ['push_block', 'get_transaction_status', 'abi_json_to_bin', 'nope']) {
+  for (const n of ['push_block', 'abi_json_to_bin', 'nope']) {
     const r = await call(n, {});
     isNodeosError(r, 404);
     assert.deepEqual([r.json.message, r.json.error.what, r.json.error.details[0].message], ['Not Found', 'unspecified', 'Unknown Endpoint']);
@@ -667,4 +672,28 @@ test('get_raw_block: the JSON-RPC not-found code 3100002 (PR #129 and later) is 
   const e = await call('get_raw_block', { block_num_or_id: 997 });
   isNodeosError(e, 400);
   assert.equal(e.json.error.name, 'unknown_block_exception');
+});
+
+test('get_transaction_status is passed through to the node (phase 25: it was a 404 at the edge while the node served it)', async () => {
+  const id = 'ab'.repeat(32);
+  const r = await call('get_transaction_status', { id });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.state, 'IN_BLOCK');
+  assert.equal(r.json.id, id);
+  assert.ok(lastSeen('get_transaction_status').body.includes(id), 'the request body reaches the node unchanged');
+  isNodeosError(await call('get_transaction_status', ''), 400);   // params_required, like nodeos
+  const { apis } = await (await fetch(`${base}/v1/node/get_supported_apis`)).json();
+  assert.ok(apis.includes('/v1/chain/get_transaction_status'));
+});
+test('get_code: native answer from a PR #129 node, the 501 only when the node has no route', async () => {
+  const node3 = await listen((q, r, b) => mockNode(q, r, b, 'exact'));
+  const e3 = await startEdge({ NATIVE_BASE: `http://127.0.0.1:${node3.address().port}/ext/bc/${BID}`, FEDERATOR_URL: `http://127.0.0.1:${fed.address().port}`, STATIC_DIR: staticDir });
+  try {
+    const r = await call('get_code', { account_name: 'eosio', code_as_wasm: true }, 'POST', e3.url);
+    assert.equal(r.status, 200);
+    assert.equal(r.json.account_name, 'eosio');
+    assert.equal(r.json.wasm, '0061736d');
+  } finally { e3.p.kill(); node3.close(); }
+  const old = await call('get_code', { account_name: 'eosio' });   // v1.0.0-style mock: no get_code route
+  isNodeosError(old, 501);
 });

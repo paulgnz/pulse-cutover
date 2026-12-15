@@ -421,7 +421,10 @@ const NORMALIZE = {
   send_transaction: (p) => ({ ...p, packed_context_free_data: p.packed_context_free_data == null ? '' : p.packed_context_free_data }),
 };
 const NATIVE = new Set(['get_info', 'get_account', 'get_block', 'get_block_info', 'get_abi', 'get_raw_abi', 'get_table_rows', 'get_table_by_scope',
-  'get_currency_balance', 'get_currency_stats', 'get_code_hash', 'get_required_keys', 'push_transaction', 'send_transaction']);
+  'get_currency_balance', 'get_currency_stats', 'get_code_hash', 'get_required_keys', 'push_transaction', 'send_transaction',
+  // Served by the node from PR #129 on (nodeos 5.0.3 serves it only with transaction-finality-status-max-storage-size-gb
+  // set; otherwise its answer is the same 404 Unknown Endpoint a node without the route gives). Passed through as is.
+  'get_transaction_status']);
 
 const isoMs = (ms) => new Date(ms).toISOString().replace('Z', '').slice(0, 23);
 // Native get_block_info prints the block time with Rust's Debug format ("TimePoint { elapsed: Microseconds
@@ -759,7 +762,12 @@ const POLY = {
       return err(400, 'invalid_params', `get_transaction_id: ${e.message}`);
     }
   },
-  get_code: async () => unavailable('get_code', 'the node exposes no way to read contract code bytes (get_code_hash and get_abi/get_raw_abi work)'),
+  // PR #129 nodes serve get_code natively; a v1.0.0 node has no route for it (404 both ways): then the 501 as before.
+  async get_code(p) {
+    const r = await native('get_code', JSON.stringify(p));
+    if (r.status && r.status !== 404) return { status: r.status, raw: r.text, contentType: (r.headers && r.headers['content-type']) || 'application/json' };
+    return unavailable('get_code', 'the node exposes no way to read contract code bytes (get_code_hash and get_abi/get_raw_abi work)');
+  },
   compute_transaction: async () => unavailable('compute_transaction', 'no dry-run execution endpoint'),
   send_read_only_transaction: async () => unavailable('send_read_only_transaction', 'no read-only execution endpoint'),
 };
