@@ -59,10 +59,14 @@ Responses that are not a plain pass-through carry an `x-pulse-edge` header sayin
 | `get_accounts_by_authorizers` | polyfill | `keys`: discovery = the federator's `get_key_accounts` per key; `accounts` (name = any permission, or `{actor, permission}`): discovery = the federator's `get_controlled_accounts`. Truth = the chain's `get_account` for every candidate: a row `{account_name, permission_name, authorizing_key \| authorizing_account, weight, threshold}` is emitted only where the key or account is in that permission **now**. Federator unreachable: 502; a discovery the federator marks `partial`, or a candidate whose `get_account` failed with anything but "unknown account": 503 (`discovery_incomplete` / `verification_unavailable`), never an answer that looks complete. Keys are printed `EOS…`; rows come account-authorized first, then by key, in permission-creation order as far as `get_account` shows it (account creation time, then name). Malformed keys and names get nodeos' parser errors. Completeness depends on the indexes having seen every permission change (see limits) |
 | `get_transaction_id` | polyfill | sha256 of the packed transaction. Sound without an ABI for a transaction whose action data is hex (what eosjs and wharfkit send); JSON action data needs the contract ABI and is a 501. Like nodeos 5.0, `{transaction: …}` wrappers and `{packed_trx}` are refused with `Transaction actions are missing or invalid` |
 | `get_code` | native (PR #129 nodes), else 501 upstream | passed to the node's own `get_code` when it has the route; a PulseVM v1.0.0 node has none (404 both ways) and then it is the 501 |
-| `get_transaction_status` | native | passed through unchanged (PR #129 nodes serve it: `admitted` / `included` / `execution_failed` / `expired` / `unknown`). nodeos 5.0.3 serves it only with `transaction-finality-status-max-storage-size-gb` set, otherwise 404; a v1.0.0 node has no route either (its 404 passes through) |
 | `compute_transaction` | 501 upstream | no dry-run execution endpoint |
 | `send_read_only_transaction` | 501 upstream | no read-only execution endpoint |
 | `push_block` | 404 | answered like a non-producer node |
+
+`get_transaction_status` (not in the table: a Leap 5 node serves it only with
+`transaction-finality-status-max-storage-size-gb` set, otherwise it is a 404) is passed through to the node unchanged.
+PulseVM PR #129 nodes serve it (`admitted` / `included` / `execution_failed` / `expired` / `unknown`; `id` or `tx_id`);
+a v1.0.0 node has no route, and its 404 passes through.
 
 Anything else under `/v1/chain/` (including `abi_json_to_bin`, `abi_bin_to_json` and `get_finalizer_info`, which
 Leap 5 does not serve either) is a nodeos-style 404.
