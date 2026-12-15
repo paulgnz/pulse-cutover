@@ -11401,7 +11401,7 @@ fn r30r3_every_source_mutation_goes_through_the_shadow_gate() {
     // Round-4 review (F3): scan EVERY src/*.rs (outside its #[cfg(test)] module) for EVERY mutating ChainOps call,
     // through any receiver (`self.ops.x(`, `ops.x(`, `o.x(` after a rebinding, `ChainOps::x(`). Each one must carry an
     // explicit `// ungated: <reason>` marker, or (src/drill.rs, owned by the drill's own guard) be listed exactly below.
-    let files: [(&str, &str); 25] = [
+    let files: [(&str, &str); 26] = [
         ("beacon.rs", include_str!("../src/beacon.rs")),
         ("config.rs", include_str!("../src/config.rs")),
         ("coord.rs", include_str!("../src/coord.rs")),
@@ -11427,6 +11427,7 @@ fn r30r3_every_source_mutation_goes_through_the_shadow_gate() {
         ("upstream.rs", include_str!("../src/upstream.rs")),
         ("verify.rs", include_str!("../src/verify.rs")),
         ("producer_gate.rs", include_str!("../src/producer_gate.rs")),
+        ("identity.rs", include_str!("../src/identity.rs")),
     ];
     // The drill's own guarded calls (DrillGuard forwards only the request it scheduled; tests/drill.rs proves it).
     let drill_allowed = [

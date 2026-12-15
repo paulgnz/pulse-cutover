@@ -68,6 +68,11 @@ pub struct Config {
     /// `schedule_at_h`, upstream backend only. Unset (the default): the ceremony runs exactly as without it.
     #[serde(default)]
     pub halt_ceremony: Option<HaltCeremony>,
+    /// Producer identity of the target validators (docs/HALT-CEREMONY.md "Per-node producer identity"). Absent: the
+    /// legacy shared identity (the chain config base's producer_name and producer_key, which must be the genesis key).
+    /// New configs set it; `mode = "per-node"` is the default inside the section.
+    #[serde(default)]
+    pub producer_identity: Option<crate::identity::ProducerIdentity>,
     /// Append-only JSONL journal — the ceremony's evidence log and the
     /// resume-after-crash source of truth.
     pub journal_path: PathBuf,
@@ -1207,6 +1212,17 @@ impl Config {
                     "source.rpc_retry_secs = {r} must be > 0 and below source.snapshot_timeout_secs ({})",
                     config.source.snapshot_timeout_secs
                 ));
+            }
+        }
+        if let Some(pi) = &config.producer_identity {
+            pi.validate()?;
+            if pi.mode == crate::identity::IdentityMode::Shared
+                && !config.ceremony.rehearsal
+                && config.ceremony.chain_id.as_deref().is_some_and(is_xpr_mainnet)
+            {
+                return Err("producer_identity.mode = \"shared\" puts one signing key on every validator: refused for XPR \
+                            mainnet (each validator signs as its own producer; use mode = \"per-node\")"
+                    .into());
             }
         }
         if config.ceremony.quiescence_timeout_secs == 0 {
