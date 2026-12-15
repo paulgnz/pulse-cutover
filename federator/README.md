@@ -99,7 +99,9 @@ It is **validated, not trusted**, before any history is served:
 1. `cut_block_id` must encode `cut_block` (Antelope ids carry the height in their first 4 bytes),
    `chain_id` must be a chain id, `cut_time` a time.
 2. `CHAIN_URL` must serve `chain_id` or `target_chain_id` (the new chain's id: the agent always writes it, and
-   since the new-chain_id decision it differs from `chain_id` in production too), with head at or
+   since the new-chain_id decision it differs from `chain_id` in production too; when it differs, ONLY the target
+   chain_id is accepted: the source continuing past the cut after a return to the old chain is a mismatch, and the
+   boundary file must then be removed), with head at or
    past the cut, and its block `cut_block` must be `cut_block_id` (`BOUNDARY_BLOCK_CHECK=off` skips
    this one check, only for a chain that cannot serve that block; then a same-chain-id source
    continuation could also pass).

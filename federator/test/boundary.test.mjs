@@ -262,6 +262,11 @@ test('boundary: unverifiable at start (chain down) fails closed; a target chain_
     assert.equal((await get(url, '/v2/history/get_actions?account=alice')).status, 200, 'rehearsal: target signs with another chain_id');
   } finally { S.chainId = CHAIN; }
 });
+test('boundary: a boundary naming another target chain_id is a mismatch against the SOURCE chain (return to the old chain)', async () => {
+  reset();   // S.chainId = CHAIN = the boundary's source chain_id, block at H identical: everything but the chain_id passes
+  const { url } = await federator({ ...GOOD, target_chain_id: OTHER_CHAIN });
+  assert.match((await refuses(url, 'mismatch')).json.error, /SOURCE chain_id .*remove the boundary file/);
+});
 test('boundary: a file that disappears after it was loaded fails closed (never falls back to unlimited legacy)', async () => {
   reset();
   const { url, file } = await federator(GOOD);
