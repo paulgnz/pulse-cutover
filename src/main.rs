@@ -27,6 +27,8 @@ usage: pulse-cutover <command> [options]   (pulse-cutover <command> --help for e
 read-only, safe anywhere (including production):
   doctor          survey this box (nodeos, nginx/haproxy, disk, ports) + per-mode verdicts
   status          how far the ceremony got, from the journal
+  identity        per-node producer identity: the fleet map, this node's config, a schedule's coverage
+  stall-check     is a chain's head advancing? (PulseVM RPC or any /v1 base; exit 1 = stalled; --watch to keep polling)
   scan-contracts  list contracts that reference host functions PulseVM stubs (advisory)
   report          build a sanitized tar.gz to share (keys/tokens auto-redacted)
   beacon          report readiness + ceremony evidence to mission control
@@ -35,6 +37,10 @@ read-only, safe anywhere (including production):
   drill           readiness drill: snapshot the LIVE chain at an agreed H (no freeze, no pause),
                   convert it, report the evidence; never creates or ignites anything (heavy;
                   --cancel stops a running one)
+  halt-capture    halt ceremony: capture blocks + header states H..P while still reversible (reads the
+                  source API, writes only [halt_ceremony] capture_dir; --check: completeness only)
+  halt-confirmations  halt ceremony: merge single-signature confirmation files, refuse duplicates,
+                  count them against the quorum (writes only --out)
 
 mutating (normally driven by install.sh / cutover.sh):
   run             run the ceremony to LIVE (exit 0), ABORTED or HALTED (exit 1)
@@ -44,7 +50,7 @@ mutating (normally driven by install.sh / cutover.sh):
   join            a STRANDED/ABORTED producer joins the target chain a quorum of the event already runs LIVE";
 
 const HELP_RUN: &str = "\
-pulse-cutover run --config ceremony.toml
+pulse-cutover run --config ceremony.toml [--adopt-halt-binding]
 
 Runs the cutover ceremony described by the config, journaling every step:
 ARMED -> FROZEN -> SNAPSHOTTED -> VERIFIED -> IGNITED [-> FLIPPED] -> LIVE.
@@ -55,6 +61,9 @@ wraps this with preflight checks and plain-language output.
 
 Exit codes: 0 = LIVE, 1 = did not reach LIVE (journal has the reason), 4 = ABORTED with the rollback incomplete,
 6 = stopped by SIGTERM / SIGINT at a safe point (journaled `stopped_by_signal`; never inside a pause or resume).
+--adopt-halt-binding: a journal armed before the halt ceremony binding existed is bound to this config's
+[halt_ceremony] (printed, then journaled `halt_binding_adopted`); without it such a journal is refused with a halt
+config. Journals without the halt ceremony are unaffected.
 If the process dies, re-run the same command — it resumes from the journal.
 
 EXAMPLES
@@ -62,7 +71,12 @@ EXAMPLES
   ./cutover.sh --manifest ceremony.json     # the friendly wrapper";
 
 const HELP_UNHALT: &str = "\
-pulse-cutover unhalt --config ceremony.toml --i-understand
+pulse-cutover unhalt --config ceremony.toml --i-understand [--accept-source-finding]
+
+--accept-source-finding (the halt ceremony, a HALT after ignition only): the operator accepts exactly the old-chain
+finding the halt recorded (a transaction after H with its blocks, ids and counts; a replaced block P with its new id;
+or an old-chain node that cannot be read), after a fleet-wide decision. It is journaled with the finding; the next
+`run` goes on to LIVE with the admission lock still held on the old chain, and HALTS again on any OTHER finding.
 
 A HALTED journal is sealed: ignition may have started on this node, so the agent
 refused to continue or roll back on its own. After the coordinator has made the
@@ -77,7 +91,7 @@ chain the source belongs to (docs/DESIGN-shadow.md, manual recovery); a new shad
 fresh journal.";
 
 const HELP_ROLLBACK: &str = "\
-pulse-cutover rollback --config ceremony.toml [--wait SECS] [--force-after-ignite] [--force-stranded --i-understand] [--no-journal-i-know]
+pulse-cutover rollback --config ceremony.toml [--wait SECS] [--force-after-ignite] [--force-stranded --i-understand] [--no-journal-i-know] [--adopt-halt-binding]
 pulse-cutover rollback --config ceremony.toml --cancel-intent --i-understand
 
 What `./cutover.sh abort` runs. It takes the journal's exclusive lock (waiting up to --wait
@@ -344,8 +358,86 @@ EXAMPLES
   pulse-cutover join --config /var/lib/pulse-cutover/ceremony-ev-42.toml --event ev-42
   pulse-cutover join --config /var/lib/pulse-cutover/ceremony-ev-42.toml --event ev-42 --reverify";
 
+const HELP_HALT_CAPTURE: &str = "\
+pulse-cutover halt-capture --config ceremony.toml [--rpc URL] [--host-header HOST] [--timeout-secs N]
+pulse-cutover halt-capture --config ceremony.toml --check
+
+The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). The upstream restore gate needs H's block and header
+state and every (block, header state) pair H+1..P. nodeos serves a header state only while its block is still
+reversible, so the capture must run from before H until P: start it from the on_freeze hook, detached:
+`setsid pulse-cutover halt-capture --config <base config> >/var/log/halt-capture.log 2>&1 &`. With an `await` base
+config (no H) it uses the config `await` derived for the ceremony in progress (<journal dir>/ceremony-<event id>.toml).
+
+It polls the source API (source.rpc_url, or --rpc) and writes block-<n>.json and block-<n>.state.json for H..P into
+halt_ceremony.capture_dir, atomically. Resumable: pairs already captured and linked are kept; a block replaced by a
+micro-fork is fetched again, also after P is captured: every pass re-reads every captured block's id from the chain.
+It ends when every pair H..P is captured and reconciled, the local producer reports paused (source.producer_api_url)
+and block P's id has stayed the same for halt_ceremony.capture_stable_polls polls (exit 0), or
+when a missing pair's block is already irreversible (exit 1: the capture is lost for this H; the round cannot boot).
+--host-header sets the Host header nodeos validates (e.g. 0.0.0.0:8888 for a port-mapped container).
+
+--check runs only the completeness check (every pair present, each header state for its block, H+1..P linked and
+empty) and prints the report. Read-only on the chain; writes only the capture directory.";
+
+const HELP_HALT_CONFIRMATIONS: &str = "\
+pulse-cutover halt-confirmations --config ceremony.toml [--from DIR|FILE] [--out FILE] [--new-chain-id HEX] [--print-digests]
+
+The halt ceremony ([halt_ceremony], docs/HALT-CEREMONY.md). Merges single-signature confirmation files (what each
+producer's voter writes to its confirmation.out_file) into the one document upstream's xpr_attach_source_block takes
+as --confirmation. The agent's manifest step does the same from halt_ceremony.confirmations_dir; this command is the
+manual step and a check before H+J.
+
+Reads every *.json in --from (default halt_ceremony.confirmations_dir; names starting with `.` are skipped), or one
+file. Tolerant, like the agent's manifest step: a file that cannot be read or parsed yet is listed and skipped; a
+malformed file, a confirmation of another ceremony (another H, P, block id, checkpoint, declaration digest, successor or
+platform id than this node's own) and a second signature from a producer or key already counted are listed as ignored
+and never counted. Checks it cannot make (this node does not know the value yet: no journal, no capture, no
+--new-chain-id) are printed as NOT checked. Signatures are not verified here: the upstream attach and verify tools
+recover each one. Prints the count against the quorum (strictly more than two thirds of halt_ceremony.committee_size).
+Each signature is verified (from a complete capture: the frozen schedule in H's header state): the producer must be in
+the schedule, the key must be its schedule key, and the signature must recover to it over the confirmation digest; a
+bad signature never counts and never displaces a good one. --print-digests prints the digest computed per file:
+compare it with the voter's `--print-digest` output (\"digest\") on any host to cross-check the digest computation.
+Exit 0 = merged with a quorum, 3 = short of the quorum (still written when anything matched). Writes only --out
+(default: stdout).
+
+A network coordinator source (the voter's coordinator_url endpoints) is NOT implemented: drop the files by hand.";
+
+const HELP_IDENTITY: &str = "\
+pulse-cutover identity --config ceremony.toml [--schedule FILE]
+
+Per-node producer identity ([producer_identity], docs/HALT-CEREMONY.md \"Per-node producer identity\"). Checks, without
+touching any chain: the fleet map (every node once, every producer on one node, every key once); that the genesis
+initial_key (upstream.genesis_base) is genesis_producer's key; that upstream.chain_config_base is THIS node's own identity
+(producer_name, and producer_key's public key = this node's signing_key). Prints public keys only.
+
+--schedule FILE: a get_producer_schedule answer (the source's before the cut, or the successor's after a schedule
+change). Checks that every scheduled producer runs on exactly one node with the scheduled key, lists validators with no
+scheduled producer, and says whether THIS node may switch to its own producer_name now (only once the ACTIVE schedule
+names its producer with its key; restart the node with <chain config>.own.json then).
+Exit 0 = no problem, 1 = a problem (printed).";
+
+const HELP_STALL_CHECK: &str = "\
+pulse-cutover stall-check --url URL [--max-idle-secs 30] [--watch [--interval-secs 5]]
+
+Is the chain's head advancing? Read-only; needs no config or journal, so validators, API nodes and history nodes can
+all run it (cron, a monitoring probe, a terminal during a ceremony). MetalGo's /ext/health stays `healthy: true` while a
+PulseVM chain is halted (every node refusing to build, e.g. a schedule with no running producer), so watch the head.
+
+URL: the PulseVM JSON-RPC endpoint (http://127.0.0.1:9650/ext/bc/<BID>/rpc, pulsevm.getInfo) or any nodeos-compatible
+/v1 base (http://127.0.0.1:8888 for nodeos, http://127.0.0.1:9650/ext/bc/<BID> for the node's native /v1, the
+pulse-edge gateway): /v1/chain/get_info.
+One-shot (default): judged by the head block's own time. Prints `advancing: …` (exit 0), `STALLED: head N has not
+advanced for S s (limit L s)` (exit 1), or the URL did not answer (exit 2).
+--watch: poll every --interval-secs, print one line per poll (UTC time, head, verdict) and keep going; the head is
+also judged by when THIS observer saw it move (a node clock off by minutes does not fake a stall). Ctrl-C to stop.
+--max-idle-secs: PR #129 nodes build an empty block every empty_block_interval_ms (default 5000) on an idle chain,
+so the default 30 s is six heartbeats. Raise it if you set a longer interval. nodeos: 0.5 s blocks.";
+
 fn help_for(cmd: &str) -> Option<&'static str> {
     match cmd {
+        "identity" => Some(HELP_IDENTITY),
+        "stall-check" => Some(HELP_STALL_CHECK),
         "run" => Some(HELP_RUN),
         "loop" => Some(HELP_LOOP),
         "status" => Some(HELP_STATUS),
@@ -359,6 +451,8 @@ fn help_for(cmd: &str) -> Option<&'static str> {
         "rollback" => Some(HELP_ROLLBACK),
         "join" => Some(HELP_JOIN),
         "drill" => Some(HELP_DRILL),
+        "halt-capture" => Some(HELP_HALT_CAPTURE),
+        "halt-confirmations" => Some(HELP_HALT_CONFIRMATIONS),
         _ => None,
     }
 }
@@ -405,6 +499,8 @@ fn main() {
         "run" => cmd_run(&args),
         "loop" => cmd_loop(&args),
         "status" => cmd_status(&args),
+        "identity" => cmd_identity(&args),
+        "stall-check" => cmd_stall_check(&args),
         "verify" => cmd_verify(&args),
         "doctor" => cmd_doctor(&args),
         "scan-contracts" => cmd_scan(&args),
@@ -415,6 +511,8 @@ fn main() {
         "rollback" => cmd_rollback(&args),
         "join" => cmd_join(&args),
         "drill" => cmd_drill(&args),
+        "halt-capture" => cmd_halt_capture(&args),
+        "halt-confirmations" => cmd_halt_confirmations(&args),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -491,6 +589,22 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     })
 }
 
+/// `--adopt-halt-binding` (run, rollback): a journal armed before the halt ceremony binding existed is bound to this
+/// config's `[halt_ceremony]`; what will be bound is printed first.
+fn adopt_halt_binding_if_asked<O: pulse_cutover::ops::ChainOps>(
+    args: &[String],
+    cfg: &Config,
+    machine: &mut Machine<'_, O>,
+) {
+    if flag(args, "--adopt-halt-binding") {
+        eprintln!(
+            "--adopt-halt-binding: if this journal's arming record has no halt ceremony binding, it will be bound to: {}",
+            cfg.halt_binding()
+        );
+        machine.adopt_halt_binding();
+    }
+}
+
 fn load_config(args: &[String]) -> Result<Config, String> {
     let path = arg(args, "--config").ok_or("missing --config")?;
     let cfg = Config::load(&PathBuf::from(path))?;
@@ -523,6 +637,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         eprintln!("resuming ceremony from journaled state {state}");
     }
     let mut machine = Machine::new(&cfg, &ops, journal, recovered);
+    adopt_halt_binding_if_asked(args, &cfg, &mut machine);
     let terminal = match machine.run() {
         Ok(t) => t,
         Err(e) if e.starts_with("HALTED") || e.contains("HALTED (journaled)") => {
@@ -676,6 +791,15 @@ fn cmd_unhalt(args: &[String]) -> Result<(), String> {
     let who = std::env::var("SUDO_USER")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "unknown".into());
+    if flag(args, "--accept-source-finding") {
+        let finding = pulse_cutover::machine::halted_source_finding(&cfg.journal_path, back)?;
+        journal.evidence(
+            state::State::Halted,
+            serde_json::json!({"halt_source_finding_accepted": finding, "by": who,
+                "note": "the operator accepts exactly this old-chain finding after ignition; the lock stays held"}),
+        )?;
+        println!("accepted the old-chain finding: {finding}");
+    }
     journal.evidence(
         state::State::Halted,
         serde_json::json!({"unhalted_by": who, "returning_to": back.as_str()}),
@@ -699,6 +823,10 @@ fn cmd_unhalt(args: &[String]) -> Result<(), String> {
     }
     journal.transition(back, data)?;
     println!("unhalted: journal returned to {back}");
+    if cfg.halt_ceremony.is_some() {
+        println!("halt ceremony: nothing holds the admission lock until an agent runs again (a nodeos restart drops it): \
+                  start `pulse-cutover run` with this config now; it re-asserts the lock before anything else");
+    }
     Ok(())
 }
 
@@ -790,6 +918,7 @@ fn cmd_rollback(args: &[String]) -> Result<(), String> {
     .with_hook_timeout(cfg.hooks.timeout_secs)
     .with_pgid_file_for(&cfg.journal_path);
     let mut machine = Machine::new(&cfg, &ops, journal, recovered);
+    adopt_halt_binding_if_asked(args, &cfg, &mut machine);
     let result = machine.operator_rollback_opts(force, flag(args, "--force-stranded"));
     drop(machine); // releases the journal lock
     if audit_only {
@@ -861,6 +990,202 @@ fn cancel_rollback_intent(cfg: &Config, understood: bool) -> Result<(), String> 
         serde_json::json!({"rollback_intent_cancelled": true, "cancelled_by": by}),
     )?;
     println!("rollback intent cancelled (journaled, by {by}); `run` may continue from state {st}");
+    Ok(())
+}
+
+/// The `[halt_ceremony]` section and the agreed H and P, or a usage error.
+fn halt_params(cfg: &Config) -> Result<(&pulse_cutover::config::HaltCeremony, u64, u64), String> {
+    let hc = cfg
+        .halt_ceremony
+        .as_ref()
+        .ok_or("this config has no [halt_ceremony] section")?;
+    let (h, p) = (cfg.ceremony.freeze_height, hc.stop_height);
+    pulse_cutover::halt::check_stop_height(h, p, hc.min_stop_window_blocks)
+        .map_err(|e| format!("H and P are not both known in this config: {e}"))?;
+    Ok((hc, h, p))
+}
+
+fn cmd_halt_capture(args: &[String]) -> Result<(), String> {
+    let mut cfg = load_config(args)?;
+    // An `await` base config has no H yet: use the config `await` derived for the ceremony in progress (written at
+    // ARM as <journal dir>/ceremony-<event id>.toml), so an on_freeze hook can name the base config.
+    if cfg.ceremony.freeze_height == 0 {
+        let (id, derived, _) = pulse_cutover::coord::resumable_ceremony(&cfg).ok_or(
+            "this config has no H and no ceremony derived from it is in progress (run `await` first, or pass the \
+             derived config <journal dir>/ceremony-<event id>.toml)",
+        )?;
+        eprintln!(
+            "halt-capture: using the config derived for event {id}: {}",
+            derived.display()
+        );
+        cfg = Config::load(&derived)?;
+    }
+    let (hc, h, p) = halt_params(&cfg)?;
+    let dir = hc.capture_dir.clone();
+    let report = |r: &pulse_cutover::halt::CaptureReport| {
+        println!(
+            "{}",
+            serde_json::json!({"complete": true, "h": r.h, "p": r.p, "pairs": r.pairs,
+                "h_block_id": r.h_block_id, "p_block_id": r.p_block_id, "capture_dir": dir})
+        )
+    };
+    if flag(args, "--check") {
+        return match pulse_cutover::halt::check_capture(&dir, h, p) {
+            Ok(r) => {
+                report(&r);
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "capture of H={h}..P={p} in {} is not complete: {e}",
+                dir.display()
+            )),
+        };
+    }
+    let rpc = arg(args, "--rpc").unwrap_or_else(|| cfg.source.rpc_url.clone());
+    let src = pulse_cutover::halt::HttpPairSource::new(&rpc, arg(args, "--host-header"))
+        .with_producer_api(&cfg.source.producer_api_url);
+    let timeout_ms = arg(args, "--timeout-secs")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("--timeout-secs {v} is not a number"))
+        })
+        .transpose()?
+        .map(|s| s * 1000);
+    let started = std::time::Instant::now();
+    let mut last: Option<u64> = None;
+    let r = pulse_cutover::halt::run_capture(
+        &src,
+        &dir,
+        h,
+        p,
+        hc.capture_poll_ms,
+        hc.capture_stable_polls,
+        &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        &mut || {
+            timeout_ms
+                .filter(|t| started.elapsed().as_millis() as u64 > *t)
+                .map(|_| format!("halt-capture: P={p} not captured before --timeout-secs"))
+        },
+        &mut |t| match t {
+            Ok(t) if t.through != last => {
+                eprintln!(
+                    "halt-capture: head {} lib {}: pairs captured through {} (H={h}, P={p})",
+                    t.head,
+                    t.lib,
+                    t.through
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "none yet".into())
+                );
+                last = t.through;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("halt-capture: {e} (retrying)"),
+        },
+    )?;
+    report(&r);
+    Ok(())
+}
+
+fn cmd_halt_confirmations(args: &[String]) -> Result<(), String> {
+    let cfg = load_config(args)?;
+    let (hc, h, p) = halt_params(&cfg)?;
+    let from = arg(args, "--from")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hc.confirmations_dir.clone());
+    let (files, skipped_names) =
+        pulse_cutover::halt::ConfirmationSource::FileDrop(from.clone()).read_all()?;
+    // What this node knows of its own ceremony: H, P and the declaration digest from the config; the cut block id, its
+    // own checkpoint and blockchain id from its journal; P's block id from a complete capture; the successor id from
+    // --new-chain-id. Never from the files being merged. Unknown ones are listed as skipped.
+    let rec = Journal::replay(&cfg.journal_path).unwrap_or_default();
+    let capture = pulse_cutover::halt::check_capture(&hc.capture_dir, h, p).ok();
+    let expect = pulse_cutover::halt::ConfirmationExpect {
+        halt_height: Some(h),
+        pause_height: Some(p),
+        halt_block_id: rec.cut_block_id.clone(),
+        pause_block_id: capture.as_ref().map(|c| c.p_block_id.clone()),
+        checkpoint_sha256: rec.checkpoint_sha256.clone(),
+        declaration_digest: hc.declaration_digest.clone(),
+        new_chain_id: arg(args, "--new-chain-id"),
+        platform_chain_id: rec
+            .target_blockchain_id
+            .as_deref()
+            .and_then(|b| pulse_cutover::halt::platform_id_hex(b).ok()),
+    };
+    let skipped = expect.skipped();
+    if !skipped.is_empty() {
+        eprintln!(
+            "halt-confirmations: NOT checked (unknown to this node yet): {}",
+            skipped.join(", ")
+        );
+    }
+    let roster = capture.as_ref().and_then(|_| {
+        std::fs::read_to_string(pulse_cutover::halt::state_path(&hc.capture_dir, h))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|v| pulse_cutover::halt::roster_from_header_state(&v).ok())
+    });
+    if roster.is_none() {
+        eprintln!("halt-confirmations: NOT checked: signatures (no complete capture with H's header state yet)");
+    }
+    for name in &skipped_names {
+        eprintln!("halt-confirmations: not read (name starts with `.` or does not end in `.json`): {name}");
+    }
+    if flag(args, "--print-digests") {
+        for (f, doc) in &files {
+            let d = doc.as_ref().map_err(|e| e.clone()).and_then(|v| {
+                let mut body = v.clone();
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("signatures");
+                }
+                pulse_cutover::halt::confirmation_digest(&body)
+            });
+            match d {
+                Ok(d) => eprintln!("halt-confirmations: digest {} {f}", hex::encode(d)),
+                Err(e) => eprintln!("halt-confirmations: digest ? {f}: {e}"),
+            }
+        }
+    }
+    let c = pulse_cutover::halt::collect_confirmations(
+        &files,
+        hc.committee_size,
+        &expect,
+        roster.as_ref(),
+    );
+    for i in &c.ignored {
+        eprintln!("halt-confirmations: ignored: {i}");
+    }
+    for (f, e) in &c.pending {
+        eprintln!("halt-confirmations: not readable yet (retry): {f}: {e}");
+    }
+    let Some(merged) = c.merged else {
+        eprintln!(
+            "halt-confirmations: no confirmation of this node's ceremony in {}",
+            from.display()
+        );
+        std::process::exit(3);
+    };
+    let text =
+        serde_json::to_string_pretty(&merged.confirmation).map_err(|e| e.to_string())? + "\n";
+    match arg(args, "--out") {
+        Some(out) => std::fs::write(&out, text).map_err(|e| format!("write {out}: {e}"))?,
+        None => print!("{text}"),
+    }
+    eprintln!(
+        "halt-confirmations: {} of {} signed ({} needed for the quorum){}: {}",
+        merged.signers.len(),
+        merged.total,
+        pulse_cutover::halt::quorum_needed(merged.total),
+        if merged.quorum {
+            ""
+        } else {
+            " — NO QUORUM YET"
+        },
+        merged.signers.join(", ")
+    );
+    if !merged.quorum {
+        std::process::exit(3);
+    }
     Ok(())
 }
 
@@ -954,6 +1279,157 @@ fn print_drill_status(cfg: &pulse_cutover::config::Config) {
                 }
             );
         }
+    }
+}
+
+/// `stall-check` (phase 25): head advancing or not, for any operator. Exit 0 advancing, 1 stalled, 2 no answer.
+fn cmd_stall_check(args: &[String]) -> Result<(), String> {
+    use pulse_cutover::live_watch::{fetch_head_any, stall_verdict};
+    let url = arg(args, "--url").ok_or("stall-check needs --url (PulseVM …/rpc or a /v1 base)")?;
+    let num = |name: &str, d: u64| -> Result<u64, String> {
+        match arg(args, name) {
+            Some(v) => v.parse::<u64>().map_err(|_| format!("{name} {v:?} is not a whole number")),
+            None => Ok(d),
+        }
+    };
+    let max_idle = num("--max-idle-secs", 30)?;
+    let interval = num("--interval-secs", 5)?.max(1);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    if !flag(args, "--watch") {
+        let Some(h) = fetch_head_any(&agent, &url) else {
+            println!("NO ANSWER: {url} did not return a head (get_info)");
+            std::process::exit(2);
+        };
+        match stall_verdict(now(), &h, None, max_idle) {
+            Ok(d) => {
+                println!("{d}");
+                return Ok(());
+            }
+            Err(d) => {
+                println!("{d}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let (mut max_head, mut moved): (Option<u64>, Option<u64>) = (None, None);
+    loop {
+        let t = now();
+        let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(t as i64)
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .unwrap_or_default();
+        match fetch_head_any(&agent, &url) {
+            None => println!("{stamp} NO ANSWER from {url}"),
+            Some(h) => {
+                if max_head.is_some_and(|m| h.head < m) {
+                    println!("{stamp} head went BACKWARDS: {} after {} (another chain or a rollback)", h.head, max_head.unwrap_or(0));
+                }
+                if max_head.is_none_or(|m| h.head > m) {
+                    if max_head.is_some() {
+                        moved = Some(t);
+                    }
+                    max_head = Some(h.head);
+                }
+                match stall_verdict(t, &h, moved, max_idle) {
+                    Ok(d) | Err(d) => println!("{stamp} {d}"),
+                }
+            }
+        }
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
+}
+
+fn cmd_identity(args: &[String]) -> Result<(), String> {
+    use pulse_cutover::identity::IdentityMode;
+    let cfg = load_config(args)?;
+    let Some(pi) = cfg.producer_identity.as_ref() else {
+        println!("producer_identity: not set (legacy shared identity: every node signs as the chain config base's \
+                  producer_name with the genesis key)");
+        return Ok(());
+    };
+    println!(
+        "producer_identity: mode {}, genesis_producer {}, this_node {}, {} node(s)",
+        pi.mode.as_str(),
+        pi.genesis_producer,
+        pi.this_node.as_deref().unwrap_or("-"),
+        pi.nodes.len()
+    );
+    for n in &pi.nodes {
+        println!(
+            "  node {:<16} producer {:<13} key {}",
+            n.node,
+            n.producer.as_deref().unwrap_or("(none)"),
+            n.signing_key.as_deref().unwrap_or("-")
+        );
+    }
+    let mut problems = vec![];
+    let read = |p: &std::path::Path| -> Result<serde_json::Value, String> {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        serde_json::from_str(&t).map_err(|e| format!("{} is not JSON: {e}", p.display()))
+    };
+    if let Some(up) = cfg.upstream.as_ref() {
+        if let Some(g) = up.genesis_base.as_deref() {
+            match read(g).and_then(|g| {
+                let k = g["initial_key"].as_str().ok_or("genesis_base has no initial_key")?.to_string();
+                pulse_cutover::keys::parse_public_k1(&k)
+            }) {
+                Ok(k) => match pi.check_genesis_key(&k) {
+                    Ok(()) => println!("genesis initial_key: {} = {}'s key: ok", pulse_cutover::keys::format_public_k1(&k), pi.genesis_producer),
+                    Err(e) => problems.push(e),
+                },
+                Err(e) => problems.push(format!("upstream.genesis_base: {e}")),
+            }
+        }
+        if let Some(b) = up.chain_config_base.as_deref() {
+            match read(b) {
+                Ok(v) => match pi.check_base(&v.as_object().cloned().unwrap_or_default()) {
+                    Ok(()) => println!("chain config base: this node's own identity: ok"),
+                    Err(e) => problems.push(e),
+                },
+                Err(e) => problems.push(format!("upstream.chain_config_base: {e}")),
+            }
+        }
+    }
+    if let Some(f) = arg(args, "--schedule") {
+        let v = read(std::path::Path::new(&f))?;
+        let active = pulse_cutover::halt::PinnedSchedule::from_active(&v["active"])?;
+        println!(
+            "schedule v{}: {}",
+            active.version,
+            active.producers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        if v["pending"].is_object() || v["proposed"].is_object() {
+            println!("note: a schedule change is pending or proposed; the switch waits for the ACTIVE one");
+        }
+        match pi.check_schedule(&active.producers) {
+            Ok(ev) => println!("coverage: ok {ev}"),
+            Err(e) => problems.push(e),
+        }
+        if pi.mode == IdentityMode::PerNode {
+            match pi.switch_ready(&active.producers) {
+                Ok(Some(p)) => println!("switch: READY: restart this node with producer_name = {p} (the agent's <chain config>.own.json)"),
+                Ok(None) => println!("switch: nothing to do (this node keeps producer_name = {})", pi.genesis_producer),
+                Err(e) => println!("switch: NOT YET: {e}"),
+            }
+        }
+    }
+    if problems.is_empty() {
+        println!("identity: no problem");
+        Ok(())
+    } else {
+        for p in &problems {
+            println!("PROBLEM: {p}");
+        }
+        Err(format!("{} identity problem(s)", problems.len()))
     }
 }
 

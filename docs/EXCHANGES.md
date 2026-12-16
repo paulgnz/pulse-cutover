@@ -7,9 +7,10 @@ cutover. The process itself is in [PROCESS.md](PROCESS.md); what is and is not p
 ## 1. The head block number goes BACKWARDS once, at the flip
 
 The cut is block **H**. Everything up to and including H is carried over. To let H become irreversible, the
-source producers keep making **empty** blocks after H (with writes frozen) until they pause: in the rehearsals
-that was about **330 blocks** (H+1 … about H+330). Those "burn-off" blocks are **discarded**: they are not part
-of the new chain.
+source producers keep making **empty** blocks after H (with writes frozen) until they pause at the agreed stop
+height **P** (the signed halt ceremony; P − H is announced with H: 24 on a one-producer rehearsal, about 112 with
+four producers, several hundred for 21). Those "burn-off" blocks H+1 … P are **discarded**: they are not part of
+the new chain.
 
 The new chain continues from H, so its first blocks are again H+1, H+2, … with **different block ids** and
 timestamps than the discarded burn-off blocks at the same heights.
@@ -17,11 +18,12 @@ timestamps than the discarded burn-off blocks at the same heights.
 What you will see if you follow the head through the cut:
 
 ```
-old chain:  … H-1  H  H+1' H+2' … H+330'   (paused; H+1'…H+330' are discarded, empty)
+old chain:  … H-1  H  H+1' H+2' … P'      (paused; H+1'…P' are discarded, empty)
 new chain:            H+1  H+2  …           (same heights, different ids, real transactions)
 ```
 
-So `get_info.head_block_num` drops by roughly 330 at the moment your endpoint starts serving the new chain.
+So `get_info.head_block_num` drops by about P − H at the moment your endpoint starts serving the new chain. Rewind
+to H, not by a constant.
 
 **Rules for indexers and deposit pollers:**
 
@@ -76,14 +78,17 @@ transfer.
    node) until it is either found (done: do not resend) or provably dead (its expiration has passed by the
    chain's head block time and it is not found on a fully indexed, available source).
 3. Only then build and sign a replacement, under the same operation id.
-4. An HTTP 503 from the edge **during the write freeze** means the write was not accepted: safe to retry
-   later, still under the same operation id.
+4. An HTTP 503 from **your API provider's web edge** during the write freeze (what its `on_freeze` hook closes)
+   means the write was not accepted: safe to retry later, still under the same operation id. A client talking
+   straight to a producer's nodeos during the freeze gets an `actor_whitelist_exception` (the admission lock)
+   instead: also not accepted.
 
 Do not re-send signed bytes across the cut: a transaction signed for the old chain_id is rejected by the new
 chain (section 2b). Reconcile, then sign a replacement for the new chain_id.
 
-`send_transaction2` with `retry_trx: true` is refused by the edge (it does not track inclusion); a successful
-send is an admission, not an execution receipt.
+`send_transaction2` with `retry_trx: true` is refused by the pulse-edge gateway after the cut (HTTP 500
+`unsupported_feature`: it does not track inclusion); a successful send is an admission, not an execution receipt.
+Ask `/v1/chain/get_transaction_status` (served by the node and passed through by the gateway) or history.
 
 ## 4. Every write path is frozen by the operator
 
@@ -104,10 +109,12 @@ On the old chain, the active schedule's 21 producers take turns in alphabetical 
   one makes them as fast as they are proposed and accepted (in the 5-validator rehearsal on 4-vCPU hosts: about
   1.35 s per accepted block, gaps quantized to ~5 s windows, and up to tens of seconds under light traffic).
 - **A block's `producer` field** is the producer name configured on the node that built it, stamped into the
-  block, and the node refuses to build unless its key is that name's key in the active schedule (PulseVM v1.0.0,
-  `crates/pulsevm_core/src/chain/controller.rs`, lines 2210–2236). It is not a schedule slot. In rehearsals every
-  validator ran the same producer name and key (MetalBlockchain/pulsevm#107), so every block says `protonnz`
-  whoever built it.
+  block, and the node refuses to build unless its key is that name's key in the active schedule (PulseVM
+  `controller.rs`, block building). It is not a schedule slot. Right after LIVE every block carries the genesis
+  producer's name (per-node identity: only its node can build until the successor schedule changes, so blocks come
+  slowly, several seconds to tens of seconds apart); after the change each block carries the name of the validator
+  that built it, in no fixed order. A chain can stop with MetalGo health green (nobody in the schedule able to
+  build): watch the head.
 - **What behaves differently:** missed-block or "round" trackers that expect each scheduled producer to produce
   12 consecutive blocks per round; producer pay or monitoring based on `unpaid_blocks` and block counts per
   producer; dashboards that show "next producer" or a rotation order; anything that infers liveness of one

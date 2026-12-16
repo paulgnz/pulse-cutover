@@ -320,11 +320,29 @@ function request(url, { method = 'POST', body, headers = {} } = {}) {
     req.end();
   });
 }
-// metalgo 1.14 matches VM routes exactly, so /ext/bc/<BID>/v1/chain/<name> is a metalgo 404. The node picks
-// the method out of the full URL (split on "/v1/chain/"), query string included, so the method rides in the
-// query; this form also works on metalgo 1.13's prefix routes.
-const nativeUrl = (name) => `${NATIVE_BASE}/v1/chain?route=/v1/chain/${encodeURIComponent(name)}`;
-const native = (name, params) => request(nativeUrl(name), { body: typeof params === 'string' ? params : JSON.stringify(params || {}) });
+// Two node generations serve the native /v1 differently, and metalgo 1.14 matches VM routes exactly:
+//   - PulseVM with per-method routes (PR #129 and later) registers every /v1/chain/<name> as its own route and does
+//     not serve the query form;
+//   - PulseVM v1.0.0 registers one "/v1/chain" route and picks the method out of the full URL, so the method has to
+//     ride in the query: /v1/chain?route=/v1/chain/<name> (the exact path is a metalgo 404 there).
+// The edge asks the exact path first and falls back to the query form on a 404; the first form that answers
+// anything but a 404 or a 5xx is kept for the life of the process, so the probe costs one extra request, once.
+const nativeUrls = {
+  exact: (name) => `${NATIVE_BASE}/v1/chain/${encodeURIComponent(name)}`,
+  route: (name) => `${NATIVE_BASE}/v1/chain?route=/v1/chain/${encodeURIComponent(name)}`,
+};
+// Only an answer below 500 settles the form: a 503 while the node restarts says nothing about its routes.
+const settled = (r) => r.status > 0 && r.status < 500;
+let _nativeForm = null;
+async function native(name, params) {
+  const opts = { body: typeof params === 'string' ? params : JSON.stringify(params || {}) };
+  if (_nativeForm) return request(nativeUrls[_nativeForm](name), opts);
+  const a = await request(nativeUrls.exact(name), opts);
+  if (a.status !== 404) { if (settled(a)) _nativeForm = 'exact'; return a; }
+  const b = await request(nativeUrls.route(name), opts);
+  if (b.status !== 404) { if (settled(b)) _nativeForm = 'route'; return b; }
+  return b.json ? b : a; // 404 both ways: an unknown method; prefer the answer that carries a body
+}
 let _rpcId = 0;
 async function rpc(method, params) {
   const r = await request(RPC_URL, { body: JSON.stringify({ jsonrpc: '2.0', id: ++_rpcId, method, params: params || {} }) });
@@ -346,9 +364,11 @@ function nativeAbsent(r) {
   if ((r.status === 400 || r.status === 500) && r.json) return ABSENT_RE.test(JSON.stringify(r.json).slice(0, 4000));
   return false;
 }
+// pulsevm.* "block not found": 404 on v1.0.0, Leap's unknown_block_exception code 3100002 from PR #129 on.
+const RPC_BLOCK_NOT_FOUND = new Set([404, 3100002]);
 function rpcFailure(e, what) {
   const msg = `${what}: ${(e && (e.data || e.message)) || 'error'}`;
-  if (e && e.code === 404) return err(400, 'unknown_block_exception', msg, 'Bad Request');
+  if (e && RPC_BLOCK_NOT_FOUND.has(e.code)) return err(400, 'unknown_block_exception', msg, 'Bad Request');
   if (e && e.code === 400) return err(400, 'invalid_params', msg);
   return err(500, (e && e.message) || 'internal_error', msg);
 }
@@ -401,7 +421,10 @@ const NORMALIZE = {
   send_transaction: (p) => ({ ...p, packed_context_free_data: p.packed_context_free_data == null ? '' : p.packed_context_free_data }),
 };
 const NATIVE = new Set(['get_info', 'get_account', 'get_block', 'get_block_info', 'get_abi', 'get_raw_abi', 'get_table_rows', 'get_table_by_scope',
-  'get_currency_balance', 'get_currency_stats', 'get_code_hash', 'get_required_keys', 'push_transaction', 'send_transaction']);
+  'get_currency_balance', 'get_currency_stats', 'get_code_hash', 'get_required_keys', 'push_transaction', 'send_transaction',
+  // Served by the node from PR #129 on (nodeos 5.0.3 serves it only with transaction-finality-status-max-storage-size-gb
+  // set; otherwise its answer is the same 404 Unknown Endpoint a node without the route gives). Passed through as is.
+  'get_transaction_status']);
 
 const isoMs = (ms) => new Date(ms).toISOString().replace('Z', '').slice(0, 23);
 // Native get_block_info prints the block time with Rust's Debug format ("TimePoint { elapsed: Microseconds
@@ -536,7 +559,7 @@ const POLY = {
     const ref = leapBlockRef(p.block_num_or_id, 'get_raw_block', 1934);
     if (ref.fail) return ref.fail;
     const r = await rpc('pulsevm.getRawBlock', { block_num_or_id: toStr(p.block_num_or_id) });
-    if (r.error && r.error.code === 404) return unknownBlock(`Could not find block: ${ref.text}`, 1935, 'get_raw_block');
+    if (r.error && RPC_BLOCK_NOT_FOUND.has(r.error.code)) return unknownBlock(`Could not find block: ${ref.text}`, 1935, 'get_raw_block');
     return r.error ? rpcFailure(r.error, 'get_raw_block') : reply(200, r.result, { 'x-pulse-edge': 'polyfill' });
   },
   async get_block_header(p) {
@@ -739,7 +762,12 @@ const POLY = {
       return err(400, 'invalid_params', `get_transaction_id: ${e.message}`);
     }
   },
-  get_code: async () => unavailable('get_code', 'the node exposes no way to read contract code bytes (get_code_hash and get_abi/get_raw_abi work)'),
+  // PR #129 nodes serve get_code natively; a v1.0.0 node has no route for it (404 both ways): then the 501 as before.
+  async get_code(p) {
+    const r = await native('get_code', JSON.stringify(p));
+    if (r.status && r.status !== 404) return { status: r.status, raw: r.text, contentType: (r.headers && r.headers['content-type']) || 'application/json' };
+    return unavailable('get_code', 'the node exposes no way to read contract code bytes (get_code_hash and get_abi/get_raw_abi work)');
+  },
   compute_transaction: async () => unavailable('compute_transaction', 'no dry-run execution endpoint'),
   send_read_only_transaction: async () => unavailable('send_read_only_transaction', 'no read-only execution endpoint'),
 };

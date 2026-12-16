@@ -182,7 +182,10 @@ auto_rollback = true                 # on abort BEFORE ignition: resume the sour
 # [upstream] — the official import pipeline (import_backend = "upstream").
 # -----------------------------------------------------------------------------
 # [upstream]
-# work_dir = "/root/cutover-rehearsal/upstream"   # REQUIRED. export/import scratch root
+# work_dir = "/var/lib/pulse-cutover/upstream"   # REQUIRED. export/import scratch root. With [halt_ceremony] the voter
+                                                 # reads the migration genesis written here: keep it out of /root and
+                                                 # /home (the voter unit's ProtectHome hides both) and traversable by
+                                                 # the voter's user
 # export_cmd = "docker run --rm ... export.sh --snapshot {snapshot} --work-dir {export_dir}/work ..."   # REQUIRED
 # export_image = "leap-sidecar@sha256:<64 hex>" # READINESS DRILL only: the Leap 5.0.3 sidecar image BY DIGEST; a drill never
                                                  # runs export_cmd (shell) but a fixed `docker run` argument vector
@@ -221,6 +224,24 @@ auto_rollback = true                 # on abort BEFORE ignition: resume the sour
 # reset_when_source_down = false                   # allow reset_cmd while the source does not answer (to start a
                                                    # stopped node). Default: an unidentifiable source refuses the reset.
                                                    # Refused for an XPR mainnet chain_id.
+
+# -----------------------------------------------------------------------------
+# [producer_identity] — halt ceremony only: which producer each validator signs
+# as on the new chain. The same node list on every validator (the coordinator's
+# file), public keys only. Check it with `pulse-cutover identity --config <this>`.
+# See docs/HALT-CEREMONY.md "Per-node producer identity" and the worked example
+# in examples/ceremony-upstream-rehearsal.toml.
+# -----------------------------------------------------------------------------
+# [producer_identity]
+# mode = "per-node"            # "per-node" (default) or "shared" (older rehearsals; refused for XPR mainnet)
+# genesis_producer = "bpa"     # the name every node boots with; its registered key must be the genesis initial_key
+# this_node = "node1"          # which entry below is this host
+# [[producer_identity.nodes]]
+# node = "node1"
+# producer = "bpa"
+# signing_key = "PUB_K1_..."   # this node's block-signing public key
+# [[producer_identity.nodes]]
+# node = "node3"               # a validator with no producer: no producer, no signing_key
 
 # -----------------------------------------------------------------------------
 # [hooks] — shell commands at key moments. Producer mode's production profile
@@ -308,3 +329,95 @@ on_abort = "echo 'page the operator'"                    # on ABORT after rollba
 # The identity proof (docs/DESIGN-shadow.md §3) also needs: target.rpc_url a metalgo /ext/ URL (the network is proven
 # on that metalgo), source.rpc_url == source.producer_api_url's node, [coordination]/[beacon] networks named "shadow*",
 # producer mode coordinated (signed event, roster, quorum >= 2), and outbound HTTPS to public XPR mainnet APIs.
+
+# -----------------------------------------------------------------------------
+# [halt_ceremony] — OPT-IN: cooperate with the upstream halt ceremony (PulseVM PR #129;
+# docs/HALT-CEREMONY.md). Producer mode + freeze_strategy = "schedule_at_h" + import_backend =
+# "upstream" only. Unset (the default): nothing below applies and the ceremony is unchanged.
+# With it the agent never pauses the producer itself: the producer's voter pauses it at the
+# agreed stop height P; the agent keeps the admission lock and edge freeze from H - lead until
+# that pause, converts with --leap-snapshot and --schedule-sha256, pins its own checkpoint in the
+# chain config and the published schedule hash in the genesis, feeds
+# its voter, and builds the boot manifest with the halt pair before ignition.
+# -----------------------------------------------------------------------------
+# [halt_ceremony]
+# stop_height = 0                                # the agreed stop height P (written by `await` from the SIGNED event's
+                                                 # stop_height: coord.mjs event --stop-height P). 0 = not known yet
+                                                 # (an await base config); `run` refuses 0
+# declaration_window_blocks = 4000              # K: declaration votes may land this many blocks before H (>= H - the
+                                                 # block of init); {max_declaration_lag}, {decl_from} = H - K
+# confirmation_lag_blocks = 180                  # J: >= P - H; {max_confirmation_lag} (recorded; with the file drop no
+                                                 # confirmation inclusion is recorded, so it bounds nothing)
+# declaration_digest = "<64 hex>"              # the declaration the producers vote on (written by `await` from the SIGNED
+                                                 # event: coord.mjs event --declaration-digest). `run` refuses none
+# schedule_version = 0                           # the frozen schedule's version (SIGNED event: --schedule-version)
+# schedule_sha256 = "<64 hex>"                  # the PUBLISHED hash of the source's active schedule (SIGNED event:
+                                                 # --schedule-sha256; upstream `xpr_snapshot_schedule <snapshot>` prints
+                                                 # it). Checked against this node's live schedule at await, at ARM and
+                                                 # right before the freeze; passed to xpr_import_check as
+                                                 # --schedule-sha256; written into the migration genesis as
+                                                 # migration_schedule_sha256. `run` refuses none
+# min_stop_window_blocks = 12                    # P - H must be at least this (and at most 4096). Set it from the measured
+                                                 # finality lag: P - H >= 2 x (largest head - LIB + lag_margin_blocks)
+                                                 # + 12, the agent's own check (default 12; 18 for one producer)
+# lag_window_ms = 126000                         # ARM and the freeze also check P - H >= 2 x (lag + margin) + 12 with
+                                                 # the LARGEST head - LIB sampled on every head read from ARM to the
+                                                 # freeze, over at least this window (default: one schedule round,
+                                                 # committee_size x 6000 ms); ARM must come at least freeze lead + this
+                                                 # window (in 500 ms blocks) + 2 blocks before H (`await` and ARM refuse
+                                                 # later ones). 0 is rehearsal only. The upstream voter samples ONCE at
+                                                 # its start and exits if the window is too small
+# lag_margin_blocks = 2                          # added to the largest sampled lag (default 2)
+# pause_timeout_secs = 1800                      # after the H snapshot lands: head >= P, producer paused by its voter and
+                                                 # the head still, or the ceremony aborts (default 1800)
+# quiescence_min_ms = 126000                     # the paused head must stay still this long (quiescence_polls is raised to
+                                                 # cover it). Default: one schedule round, committee_size x 12 blocks x
+                                                 # 500 ms (126000 for 21; 24000 for a 4-producer rehearsal); shorter is a
+                                                 # production-profile problem
+# ceremony_contract = "cutover"                  # the ceremony contract account: right before the freeze its `ceremony`
+                                                 # row must show the declaration for H FINALIZED, or the freeze is refused
+                                                 # (the lock would refuse the remaining votes). Unset = no check
+                                                 # (a production-profile problem)
+# capture_dir = "/var/lib/pulse-cutover/halt-capture"   # REQUIRED. where `pulse-cutover halt-capture` writes
+                                                 # block-<n>.json + block-<n>.state.json for H..P
+# voter_config = "/etc/xpr-cutover-voter/config.json"   # the voter's JSON config: after VERIFIED the agent writes its
+                                                 # OWN checkpoint sha256 and migration genesis path into
+                                                 # confirmation.checkpoint_sha256 / confirmation.migration_genesis
+                                                 # (unset = by hand; a production-profile problem)
+# voter_restart_cmd = "systemctl restart xpr-cutover-voter"   # restarts the voter after each write (needs voter_config;
+                                                 # required by the production profile)
+# voter_manual_restart = false                   # no voter_restart_cmd: the operator restarts the voter by hand and the
+                                                 # agent waits for voter_check_cmd (default false)
+# voter_check_cmd = "/usr/local/bin/halt-voter-check.sh --config {voter_config} --genesis {migration_genesis} --phase {phase}"   # exits 0 once the voter runs with the values
+                                                 # just written; polled after each restart. Placeholders {voter_config},
+                                                 # {checkpoint_sha256}, {migration_genesis}, {platform_chain_id}, {phase}
+                                                 # (checkpoint | platform). After the second feed the agent also waits
+                                                 # for the voter's out_file (running is not signing). Required
+                                                 # by the production profile and by voter_manual_restart
+# voter_check_timeout_secs = 120                 # how long voter_check_cmd may take to pass (default 120)
+# voter_stop_cmd = "systemctl stop xpr-cutover-voter"   # run first on every abort (a running voter pauses its producer
+                                                 # at P once the declaration finalizes); required by the production profile
+# voter_stopped_cmd = "! systemctl is-active --quiet xpr-cutover-voter"   # optional: exits 0 only when the voter is down
+# capture_stable_polls = 10                      # halt-capture is complete once every pair is captured and reconciled,
+                                                 # the producer reports paused and block P's id stayed the same this many
+                                                 # polls (default 10)
+# capture_poll_ms = 100                          # halt-capture sleeps this long between passes that fetched nothing
+                                                 # (a pass that fetched pairs is followed at once). 1..=400: with one
+                                                 # producer LIB trails the head by ~1 block, so each header state is
+                                                 # served for ~500 ms only (default 100)
+# confirmations_dir = "/var/lib/pulse-cutover/halt-confirmations"   # REQUIRED. file drop: the producers' single-signature
+                                                 # confirmation files (or one merged file). No network coordinator source
+# committee_size = 21                            # the size of the frozen schedule the declaration names (not the number of
+                                                 # hosts); quorum = strictly more than 2/3: 21 -> 15, 4 -> 3, 1 -> 1
+                                                 # (default 21)
+# successor_id_cmd = "/opt/pulsevm/bin/xpr_halt_ceremony chain-id --genesis {genesis}"   # REQUIRED. the successor
+                                                 # chain id from this node's own genesis (last 64-hex line); run only
+                                                 # once that genesis carries both pins (checkpoint and schedule)
+# confirmations_timeout_secs = 1800              # after chain creation: wait this long for a quorum, then halt (default 1800)
+# manifest_cmds = [                              # run in order after chain creation, before ignition; any failure halts
+                                                 # before ignition (empty = a production-profile problem)
+#   "/opt/pulsevm/bin/xpr_scan_contract_votes --api {source_rpc} --contract {contract} --from {decl_from} --to {decl_to} --singleton-block {singleton_block} --out {fragment} --declare-out {declaration}",
+#   "/opt/pulsevm/bin/xpr_attach_source_block {checkpoint_manifest} {block_h} {manifest_out} --declaration {declaration} --confirmation {confirmation} --max-declaration-lag {max_declaration_lag} --max-confirmation-lag {max_confirmation_lag} --contract-ceremony {fragment} --schedule-version {schedule_version} --halt-state {halt_state} {post_pairs} --deferred-sidecar {sidecar}",
+#   "/opt/pulsevm/bin/xpr_verify_manifest {manifest_out} {checkpoint} --genesis {genesis} --platform-chain-id {platform_chain_id} --deferred-sidecar {sidecar}",
+# ]                                              # every value comes from the event and this config: nothing to edit per
+                                                 # host or round (placeholders: docs/HALT-CEREMONY.md)

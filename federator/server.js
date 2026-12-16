@@ -153,6 +153,13 @@ async function verifyBoundary(cur) {
   if (cid !== b.chain_id && cid !== b.target_chain_id) {
     return mismatch(`chain ${CHAIN_URL} serves chain_id ${cid || '(none)'}, the boundary names ${b.chain_id}${b.target_chain_id ? ` / target ${b.target_chain_id}` : ''}: stale or foreign boundary`);
   }
+  // A boundary that names a DIFFERENT target chain_id (the new-chain_id cutover) is only valid against that chain. The
+  // source chain passes every other check (same chain_id, head past the cut, same block at the cut), so after a return to
+  // the source (target abandoned, source resumed past H) a CHAIN_URL pointed at the source would otherwise validate the
+  // dead target's boundary and serve its post-cut index as history (measured: rehearsal phase 25, round 74).
+  if (b.target_chain_id && b.target_chain_id !== b.chain_id && cid !== b.target_chain_id) {
+    return mismatch(`chain ${CHAIN_URL} serves the SOURCE chain_id ${cid}, not the boundary's target ${b.target_chain_id}: the source continued past the cut (a return to the old chain?); remove the boundary file`);
+  }
   const head = Number(info.json.head_block_num);
   if (!(head >= b.cut_block)) return mismatch(`chain head ${info.json.head_block_num} is below cut_block ${b.cut_block}: CHAIN_URL is not the post-cut chain of this boundary`);
   let blockCheck = 'off (BOUNDARY_BLOCK_CHECK=off)';

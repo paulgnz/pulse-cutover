@@ -806,6 +806,25 @@ function forwardCheck(n, ev, v = fleetVerdictFor(n, ev)) {
 /** The latch record for `ev` when the relay has durably recorded that it went forward (rc.32 F2), else null. */
 const forwardLatch = (n, ev) => { const f = coord[n.id]?.forward; return f && f.event_id === ev.event_id ? f : null; };
 /**
+ * Phase 25: how the ACTIVE event can be closed, so a refused publish names the exact command. An armed event that went
+ * forward (past chain creation: LIVE, STALLED, or HALTED after ignition) is closed with `complete` (the relay refuses a
+ * plain abort for it, and agents never honour an abort after their own ignition); an armed event that never went
+ * forward, or one never armed, with `abort` (an unarmed event cannot be completed).
+ */
+function activeEventClose(n, ev, c) {
+  const id = ev.event_id;
+  const tail = `--url <relay> --net ${n.id} --event-id ${id} --key <coordinator.pem> --event-file ${id}.event.json`;
+  let forward = false, reason = '';
+  try {
+    const chk = forwardCheck(n, ev); const latched = forwardLatch(n, ev);
+    forward = !!(chk.forward || latched); reason = latched && !chk.forward ? `recorded forward at ${latched.at}` : (chk.reason || '');
+  } catch { /* no reports: not forward */ }
+  if (c.arm && forward) return { type: 'complete', why: `armed and went forward${reason ? `: ${reason}` : ''}`, cmd: `node control/coord.mjs complete ${tail}` };
+  if (c.arm) return { type: 'abort', why: 'armed, not seen past chain creation', cmd: `node control/coord.mjs abort ${tail} (if the relay answers that it went forward after all: complete instead)` };
+  return { type: 'abort', why: 'published, never armed', cmd: `node control/coord.mjs abort ${tail}` };
+}
+
+/**
  * rc.32 (fleet run s1c, F2): the first time the fleet is seen forward on the active, not aborted, not completed event,
  * record it durably in the coordination store (same atomic write + fsync as the event, the abort and the history), so
  * a later abort is still refused once the beacons stop and the verdict decays. Never cleared for that event.
@@ -1122,7 +1141,13 @@ async function handle(req, res) {
       if (n.chain_id && p.chain_id !== n.chain_id) return send(res, 409, { error: 'event chain_id does not match this network' });
       const h = sha(msg.payload);
       if (cur && !c.abort && !c.complete) {
-        if (cur.event_id !== p.event_id) return send(res, 409, { error: `event ${cur.event_id} is active; abort it (or, once it ran, mark it complete) before publishing another` });
+        if (cur.event_id !== p.event_id) {
+          // Phase 25: a round that ended HALTED left its event active and the next publish got only "is active". Say
+          // exactly which closing message the relay will take for THIS event, with the coord.mjs line to sign it.
+          const close = activeEventClose(n, cur, c);
+          return send(res, 409, { error: `event ${cur.event_id} is active (${close.why}); close it before publishing another: ${close.cmd}`,
+            active_event_id: cur.event_id, armed: !!c.arm, close_with: close.type, close_cmd: close.cmd });
+        }
         if (c.event.payload !== msg.payload) return send(res, 409, { error: 'a different payload for this event_id is already published' });
         return send(res, 200, { ok: true, type: 'event', event_id: p.event_id, event_hash: h, unchanged: true });
       }

@@ -164,6 +164,25 @@ pub struct Recovered {
     /// ABORTED or STRANDED ceremony journals `segment_start` before its first side effect: undo bookkeeping
     /// (rollback steps, rollback_done, strand intent) belongs to one segment only.
     pub segment: u64,
+    /// Upstream backend: the checkpoint sha256 of this node's own conversion (VERIFIED `checkpoint_sha256`).
+    pub checkpoint_sha256: Option<String>,
+    /// The halt ceremony: the voter feed this journal completed (`halt_voter_fed`: checkpoint sha256 + migration
+    /// genesis written into the voter config and the voter restarted). A resumed run that finds the same values in the
+    /// voter config skips the step.
+    pub halt_voter_fed: Option<Value>,
+    /// The halt ceremony: the sha256 of the boot manifest with the halt pair, journaled (`halt_manifest_built`) after
+    /// the verify command passed and BEFORE it replaced the boot manifest; `halt_manifest_installed` then carries it as
+    /// the new `boot_manifest_sha256`.
+    pub halt_manifest_sha256: Option<String>,
+    /// The halt ceremony: the platform chain id (64 hex, this node's own blockchain id) written into the voter config
+    /// after chain creation (`halt_voter_platform_fed`).
+    pub halt_voter_platform_fed: Option<String>,
+    /// The `halt_ceremony` value of the arming record: Null for a ceremony without the halt ceremony, its binding
+    /// (`config::Config::halt_binding`) otherwise. None = no arming record yet. A config whose binding differs is refused.
+    pub armed_halt: Option<Value>,
+    /// The arming record predates the halt binding (no `halt_ceremony` key): a non-halt config runs as before; a
+    /// `[halt_ceremony]` config is refused unless the operator adopts the binding (`halt_binding_adopted`).
+    pub armed_halt_unrecorded: bool,
 }
 
 /// r30 round 9: one entry of the pause-episode log (`Recovered::pause_events`).
@@ -633,6 +652,17 @@ impl Journal {
                     out.armed_shadow =
                         Some(entry.data.get("shadow").cloned().unwrap_or(Value::Null));
                 }
+                // The halt ceremony binding of the arming record (null = this journal runs without it).
+                if st == State::Armed
+                    && out.armed_halt.is_none()
+                    && !out.armed_halt_unrecorded
+                    && entry.data.get("mode").is_some()
+                {
+                    match entry.data.get("halt_ceremony") {
+                        Some(v) => out.armed_halt = Some(v.clone()),
+                        None => out.armed_halt_unrecorded = true,
+                    }
+                }
                 if st == State::Armed
                     && out.undo_tracking.is_none()
                     && entry.data.get("mode").is_some()
@@ -889,6 +919,36 @@ impl Journal {
             }
             if let Some(v) = entry.data.get("cut_height").and_then(|v| v.as_u64()) {
                 out.cut_height = Some(v);
+            }
+            if entry.kind == "transition" && entry.state == State::Verified.as_str() {
+                if let Some(c) = entry.data.get("checkpoint_sha256").and_then(|v| v.as_str()) {
+                    out.checkpoint_sha256 = Some(c.to_string());
+                }
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_voter_platform_fed")
+                .and_then(|v| v.as_str())
+            {
+                out.halt_voter_platform_fed = Some(v.to_string());
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_binding_adopted")
+                .filter(|v| v.is_object())
+            {
+                out.armed_halt = Some(v.clone());
+            }
+            if let Some(v) = entry.data.get("halt_voter_fed").filter(|v| v.is_object()) {
+                out.halt_voter_fed = Some(v.clone());
+            }
+            if let Some(v) = entry
+                .data
+                .get("halt_manifest_built")
+                .and_then(|v| v.get("sha256"))
+                .and_then(|v| v.as_str())
+            {
+                out.halt_manifest_sha256 = Some(v.to_string());
             }
             if let Some(v) = entry.data.get("degraded_since_ms").and_then(|v| v.as_u64()) {
                 out.degraded_since_ms.get_or_insert(v);

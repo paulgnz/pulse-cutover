@@ -51,7 +51,11 @@ it cannot pin a value the chain will actually use.
 3. A migrated chain refuses a genesis whose chosen id equals the XPR source chain_id.
 4. `get_info` reports both the chain_id and the blockchain ID.
 
-**Status.** Open. #108 covers chain-id identity on migrated chains, not a settable id.
+**Status.** Open. #108 covers chain-id identity on migrated chains, not a settable id. The halt ceremony (PR #129)
+adds an optional genesis `chain_id` override, but its confirmation binds the successor id derived from the genesis
+fields and the MetalGo platform id, which exists only after chain creation; registering a fixed id needs a MetalGo
+launcher change. What pulse-cutover's halt ceremony mode pins and what the ceremony binds:
+[HALT-CEREMONY.md](HALT-CEREMONY.md#chain-ids).
 
 ## U-2. A content-based state root and a deterministic free list
 

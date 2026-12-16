@@ -12,8 +12,15 @@ service; see below.)
 
 > **Before a real cut** (not needed for the beacon): your ceremony's `on_freeze` hook must close **every** write
 > path into your producer's nodeos (public and private APIs, relays, bots, other direct clients), and the head
-> block number your endpoints report will step back by a few hundred once at the flip (the discarded burn-off
-> blocks; see [EXCHANGES.md](EXCHANGES.md)). Tell your API users and exchanges.
+> block number your endpoints report will step back once at the flip to H + 1 (the source's blocks after H, up to
+> the agreed stop height P, are discarded; see [EXCHANGES.md](EXCHANGES.md)). The new chain has a **new chain_id**:
+> clients must sign for it. Tell your API users and exchanges.
+>
+> **The signed halt ceremony and per-node producer identity are not in a release yet.** `v0.5.0-rc.33` (and the
+> beacon installer below) refuses a config with `[halt_ceremony]` or `[producer_identity]` (unknown section).
+> For a ceremony, every validator builds the same commit of this branch (`cargo build --locked --release`) and
+> follows [HALT-CEREMONY.md](HALT-CEREMONY.md), which covers the voter, the boot as the genesis producer and the
+> switch to each node's own producer name.
 
 ## 1. Run one command on your node
 
@@ -81,7 +88,9 @@ PulseVM chain to track.
 
 If your node serves a public `/v1` (install mode `api`) or `/v1` + `/v2` history (mode `hyperion`), set
 `"gateway": {"mode": "edge"}` in the ceremony manifest with PulseVM v1.0.0+ (the coordinator pins
-`artifacts.edge`; [`examples/ceremony.json`](../examples/ceremony.json) is the documented manifest with the public
+`artifacts.edge`; with a PulseVM PR #129 node the edge must be a build that asks the node's per-method
+`/v1/chain/<method>` routes first: the edge of rc.32/rc.33 only uses v1.0.0's `/v1/chain?route=…` form, which a
+PR #129 node answers 404 for every call; [`examples/ceremony.json`](../examples/ceremony.json) is the documented manifest with the public
 values filled in). After the cut your `/v1` URL keeps answering the Leap 5 endpoints dapps call: the node's own
 API where it has one, translations for the rest, and a clear 501 where PulseVM cannot answer yet. In `hyperion`
 mode `/v1/history` and `/v2` go through the federator, which reads balances and permissions from the new chain
@@ -216,8 +225,13 @@ What your agent does with the same view (rc.23, coordinated events only):
 
 There is no alphabetical 12-block rotation after the cut. Snowman / ProposerVM give validators stake-weighted
 proposal windows and blocks are built on demand; a block's `producer` field is the producer name configured on the
-node that built it (PulseVM v1.0.0 `controller.rs`, block building), and in rehearsals every validator shares one
-name and key (MetalBlockchain/pulsevm#107), so all blocks show the same producer. Missed-block trackers,
+node that built it. With per-node identity ([HALT-CEREMONY.md](HALT-CEREMONY.md#per-node-producer-identity-producer_identity))
+every block carries the genesis producer's name until the successor schedule change is active and the nodes have
+switched; after that each block carries the name of the validator that built it, in no fixed order (older rehearsals
+shared one name and key, MetalBlockchain/pulsevm#107). A validator whose producer is not scheduled builds nothing.
+**Monitor the head, not MetalGo health**: a PulseVM chain can stop with `/ext/health` green (every node refusing to
+build); `pulse-cutover stall-check --url <node rpc or /v1 base>` exits 1 once the head has not advanced for
+`--max-idle-secs` (default 30). Missed-block trackers,
 `unpaid_blocks`-based pay and tools that assume a rotation will report nonsense. Details: [EXCHANGES.md §5](EXCHANGES.md#5-block-producers-after-the-cut-no-12-block-rotation).
 
 ---

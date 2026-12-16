@@ -2261,6 +2261,173 @@ fn upstream_backend_verifies_with_official_tools_and_stops_when_ignite_is_not_co
     assert!(!text.contains("ignite_started"));
 }
 
+/// The fake importer's manifest with an `import_summary` (`summary`: a JSON object), as xpr_import_check writes it.
+fn fake_import_with_summary(dir: &std::path::Path, summary: &str) {
+    let path = dir.join("fake-import.sh");
+    let body = std::fs::read_to_string(&path).unwrap().replace(
+        r#""source_chain_id":"%s"}'"#,
+        &format!(r#""source_chain_id":"%s","import_summary":{summary}}}'"#),
+    );
+    assert!(body.contains("import_summary"), "{body}");
+    write_script(&path, &body);
+}
+
+/// A fake compare in the upstream tool's shape: a matching line for every required table except `omit` (the tool
+/// prints nothing for a table absent on both sides), then its closing line, exiting `exit` (`not_matching`: tables
+/// printed as differing).
+fn fake_compare_omitting(dir: &std::path::Path, omit: &[&str], not_matching: &[&str], exit: i32) {
+    let mut body = String::from("#!/bin/sh\n");
+    for t in pulse_cutover::upstream::REQUIRED_COMPARE_TABLES {
+        if omit.contains(t) {
+            continue;
+        }
+        if not_matching.contains(t) {
+            body.push_str(&format!("echo 'table {t}: nodeos=Some(TableReport {{ rows: 1, sha256: \"aa\" }}) arena=Some(TableReport {{ rows: 2, sha256: \"bb\" }})' >&2\n"));
+        } else {
+            body.push_str(&format!("echo 'table {t}: rows=1 sha256=aa55'\n"));
+        }
+    }
+    if exit == 0 {
+        body.push_str("echo '21-table nodeos/Arena comparison passed'\nexit 0\n");
+    } else {
+        body.push_str(&format!(
+            "echo '21-table nodeos/Arena comparison FAILED' >&2\nexit {exit}\n"
+        ));
+    }
+    write_script(&dir.join("fake-compare.sh"), &body);
+}
+
+fn compare_evidence(text: &str) -> serde_json::Value {
+    text.lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["data"]["upstream_19_table_compare"].is_object())
+        .map(|v| v["data"]["upstream_19_table_compare"].clone())
+        .expect("compare evidence journaled")
+}
+
+#[test]
+fn compare_table_absent_on_both_sides_is_accepted_only_with_the_importers_zero_count() {
+    const ZEROS: &str =
+        r#"{"accounts":3,"index64_rows":0,"index_double_rows":0,"permission_links":0}"#;
+    // (a) All lines present: unchanged (VERIFIED, nothing recorded as empty), with or without a summary.
+    for summary in [None, Some(ZEROS)] {
+        let dir = tempfile::tempdir().unwrap();
+        stage_fake_upstream_tools(dir.path(), 0);
+        if let Some(s) = summary {
+            fake_import_with_summary(dir.path(), s);
+        }
+        fake_compare_omitting(dir.path(), &[], &[], 0);
+        let cfg = upstream_test_config(dir.path(), 120);
+        run_machine_result(&cfg, &MockOps::new(dir.path(), 110)).ok();
+        let j = std::fs::read_to_string(&cfg.journal_path).unwrap();
+        assert!(upstream_journal_has_verified(&j), "{j}");
+        let c = compare_evidence(&j);
+        assert_eq!(c["result"], "MATCH");
+        assert!(c.get("empty_on_both_sides").is_none(), "{c}");
+    }
+
+    // (b) Two tables absent, the importer counted 0 source rows for each: VERIFIED, journaled as empty on both sides.
+    let dir = tempfile::tempdir().unwrap();
+    stage_fake_upstream_tools(dir.path(), 0);
+    fake_import_with_summary(dir.path(), ZEROS);
+    fake_compare_omitting(
+        dir.path(),
+        &["contract_index_double", "permission_link"],
+        &[],
+        0,
+    );
+    let cfg = upstream_test_config(dir.path(), 120);
+    run_machine_result(&cfg, &MockOps::new(dir.path(), 110)).ok();
+    let j = std::fs::read_to_string(&cfg.journal_path).unwrap();
+    assert!(upstream_journal_has_verified(&j), "{j}");
+    let c = compare_evidence(&j);
+    assert_eq!(c["result"], "MATCH");
+    let empty: Vec<&str> = c["empty_on_both_sides"]
+        .as_array()
+        .expect("journaled as empty on both sides")
+        .iter()
+        .map(|e| e["table"].as_str().unwrap())
+        .collect();
+    assert_eq!(empty, ["contract_index_double", "permission_link"]);
+    assert!(c["empty_on_both_sides"][1]["evidence"]
+        .as_str()
+        .unwrap()
+        .contains("import_summary.permission_links = 0"));
+
+    // (c) A table absent while the source has rows for it (or no count, or no closing line): refused, named.
+    for (summary, closing, why) in [
+        (
+            r#"{"index64_rows":0,"permission_links":2}"#,
+            true,
+            "permission_link (the source has 2 rows for it",
+        ),
+        (
+            r#"{"index64_rows":0}"#,
+            true,
+            "permission_link (the checkpoint manifest has no import_summary.permission_links",
+        ),
+        (
+            r#"{"permission_links":0}"#,
+            false,
+            "permission_link (no closing 'nodeos/Arena comparison passed' line",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        stage_fake_upstream_tools(dir.path(), 0);
+        fake_import_with_summary(dir.path(), summary);
+        fake_compare_omitting(dir.path(), &["permission_link"], &[], 0);
+        if !closing {
+            let p = dir.path().join("fake-compare.sh");
+            let b = std::fs::read_to_string(&p)
+                .unwrap()
+                .replace("echo '21-table nodeos/Arena comparison passed'\n", "");
+            write_script(&p, &b);
+        }
+        let cfg = upstream_test_config(dir.path(), 120);
+        assert_eq!(
+            run_machine(&cfg, &MockOps::new(dir.path(), 110)),
+            State::Aborted
+        );
+        let j = std::fs::read_to_string(&cfg.journal_path).unwrap();
+        assert!(!upstream_journal_has_verified(&j), "{j}");
+        assert!(
+            j.contains("did not report a matching line for every required table")
+                && j.contains(why),
+            "{why}: {j}"
+        );
+        assert_eq!(compare_evidence(&j)["result"], "INCOMPLETE");
+    }
+    // The sidecar tables are always printed: their absence is never accepted, whatever the summary says.
+    let dir = tempfile::tempdir().unwrap();
+    stage_fake_upstream_tools(dir.path(), 0);
+    fake_import_with_summary(dir.path(), ZEROS);
+    fake_compare_omitting(dir.path(), &["transaction"], &[], 0);
+    let cfg = upstream_test_config(dir.path(), 120);
+    run_machine_result(&cfg, &MockOps::new(dir.path(), 110)).ok();
+    let j = std::fs::read_to_string(&cfg.journal_path).unwrap();
+    assert!(
+        !upstream_journal_has_verified(&j)
+            && j.contains("transaction (the compare always prints this table")
+    );
+
+    // (d) The tool exits non-zero: unchanged, a verification failure (no allowlist), even with an empty table absent.
+    let dir = tempfile::tempdir().unwrap();
+    stage_fake_upstream_tools(dir.path(), 0);
+    fake_import_with_summary(dir.path(), ZEROS);
+    fake_compare_omitting(dir.path(), &["permission_link"], &["permission"], 1);
+    let cfg = upstream_test_config(dir.path(), 120);
+    assert_eq!(
+        run_machine(&cfg, &MockOps::new(dir.path(), 110)),
+        State::Aborted
+    );
+    let j = std::fs::read_to_string(&cfg.journal_path).unwrap();
+    assert!(!upstream_journal_has_verified(&j));
+    assert!(j.contains("xpr_19_table_compare FAILED"), "{j}");
+    let c = compare_evidence(&j);
+    assert_eq!(c["result"], "MISMATCH");
+    assert_eq!(c["failing_tables"], serde_json::json!(["permission"]));
+}
+
 #[test]
 fn upstream_export_without_sidecar_fails_verification() {
     let dir = tempfile::tempdir().unwrap();
@@ -11234,13 +11401,14 @@ fn r30r3_every_source_mutation_goes_through_the_shadow_gate() {
     // Round-4 review (F3): scan EVERY src/*.rs (outside its #[cfg(test)] module) for EVERY mutating ChainOps call,
     // through any receiver (`self.ops.x(`, `ops.x(`, `o.x(` after a rebinding, `ChainOps::x(`). Each one must carry an
     // explicit `// ungated: <reason>` marker, or (src/drill.rs, owned by the drill's own guard) be listed exactly below.
-    let files: [(&str, &str); 24] = [
+    let files: [(&str, &str); 26] = [
         ("beacon.rs", include_str!("../src/beacon.rs")),
         ("config.rs", include_str!("../src/config.rs")),
         ("coord.rs", include_str!("../src/coord.rs")),
         ("doctor.rs", include_str!("../src/doctor.rs")),
         ("drill.rs", include_str!("../src/drill.rs")),
         ("fleet.rs", include_str!("../src/fleet.rs")),
+        ("halt.rs", include_str!("../src/halt.rs")),
         ("journal.rs", include_str!("../src/journal.rs")),
         ("keys.rs", include_str!("../src/keys.rs")),
         ("lib.rs", include_str!("../src/lib.rs")),
@@ -11259,6 +11427,7 @@ fn r30r3_every_source_mutation_goes_through_the_shadow_gate() {
         ("upstream.rs", include_str!("../src/upstream.rs")),
         ("verify.rs", include_str!("../src/verify.rs")),
         ("producer_gate.rs", include_str!("../src/producer_gate.rs")),
+        ("identity.rs", include_str!("../src/identity.rs")),
     ];
     // The drill's own guarded calls (DrillGuard forwards only the request it scheduled; tests/drill.rs proves it).
     let drill_allowed = [

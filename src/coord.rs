@@ -25,6 +25,11 @@
 //!   release_sha256  the PulseVM plugin build; rejected if `target.plugin_path` hashes differently
 //!                   or is not set (an unverifiable plugin refuses the event)
 //!   snapshot_sha256 the expected cut snapshot hash, once known (becomes snapshot.expected_sha256)
+//!   stop_height     the upstream halt ceremony's agreed stop height P (becomes halt_ceremony.stop_height); required
+//!                   by a node with [halt_ceremony], refused by one without (docs/HALT-CEREMONY.md)
+//!   schedule_sha256 with stop_height: the published hash of the source's active producer schedule (becomes
+//!                   halt_ceremony.schedule_sha256); `await` refuses the event while this node's live schedule hashes
+//!                   to anything else
 //! XPR mainnet (RISK-REGISTER D-10): the event must name `chain_id` and `h`; at a fresh ARM the agent re-fetches
 //! it from the relay, re-verifies the signature and the payload hash, and requires it to bind this node's source
 //! chain, H, roster and quorum (`mainnet_event_problems`). Events without chain_id still load elsewhere.
@@ -119,6 +124,11 @@ pub fn validate_event(
                 h.saturating_sub(head)
             ));
         }
+        // The halt ceremony samples the finality lag from ARM to the freeze: the event must leave room for an ARM
+        // that early (the agent refuses a later ARM with the same number).
+        if let Some(problem) = halt_arm_lead_problem(cfg, ev, h, head) {
+            return Err(problem);
+        }
     }
     // rc.23 review #8: a producer-mode event without a roster has no quorum to judge: the fleet gate would
     // count whoever reports, and the resume guard could never tell whether peers can commit without
@@ -194,6 +204,81 @@ pub fn validate_event(
             return Err("an XPR MAINNET event must pin the new chain's id (target_chain_id; coord.mjs event --target-chain-id)".into());
         }
         None => {}
+    }
+    // The halt ceremony's agreed stop height P, signed next to H: a [halt_ceremony] node needs it, and a node without
+    // that section must not follow an event whose producers stop at P (the fleet would run two procedures).
+    match (
+        ev.get("stop_height").filter(|v| !v.is_null()),
+        &cfg.halt_ceremony,
+    ) {
+        (Some(p), Some(hc)) => {
+            let p = p
+                .as_u64()
+                .ok_or("event stop_height is not a block number")?;
+            crate::halt::check_stop_height(h, p, hc.min_stop_window_blocks)
+                .map_err(|e| format!("event {e}"))?;
+            if hc.stop_height > 0 && hc.stop_height != p {
+                return Err(format!(
+                    "event stop_height {p} ≠ local halt_ceremony.stop_height {}",
+                    hc.stop_height
+                ));
+            }
+            // The declaration the producers vote on (it binds the roster and the contract account) and the schedule
+            // version it names: the declaration check before the freeze and the confirmations are held to them.
+            let digest = ev["declaration_digest"]
+                .as_str()
+                .and_then(crate::halt::hex64)
+                .ok_or("event has no declaration_digest (64 hex): a [halt_ceremony] node needs the declaration the \
+                        producers vote on (coord.mjs event --declaration-digest)")?;
+            if hc
+                .declaration_digest
+                .as_deref()
+                .is_some_and(|d| !d.eq_ignore_ascii_case(&digest))
+            {
+                return Err("event declaration_digest differs from local halt_ceremony.declaration_digest".into());
+            }
+            let version = ev["schedule_version"].as_u64().ok_or(
+                "event has no schedule_version: a [halt_ceremony] node needs the frozen schedule's version \
+                 (coord.mjs event --schedule-version)",
+            )?;
+            if hc.schedule_version.is_some_and(|v| v != version) {
+                return Err("event schedule_version differs from local halt_ceremony.schedule_version".into());
+            }
+            // The published schedule hash: every host pins the same value before H (the converter, the genesis and
+            // the voters are all held to it).
+            let pin = ev["schedule_sha256"]
+                .as_str()
+                .and_then(crate::halt::hex64)
+                .ok_or("event has no schedule_sha256 (64 hex): a [halt_ceremony] node needs the published hash of the \
+                        source's active schedule (coord.mjs event --schedule-sha256; xpr_snapshot_schedule prints it)")?;
+            if hc
+                .schedule_sha256
+                .as_deref()
+                .is_some_and(|d| !d.eq_ignore_ascii_case(&pin))
+            {
+                return Err("event schedule_sha256 differs from local halt_ceremony.schedule_sha256".into());
+            }
+        }
+        (None, Some(_)) => {
+            return Err("event has no stop_height: a [halt_ceremony] node needs the agreed stop height P in the \
+                        signed event (coord.mjs event --stop-height)"
+                .into())
+        }
+        (Some(_), None) => {
+            return Err("event pins a stop_height (the upstream halt ceremony) but this node has no [halt_ceremony] \
+                        section"
+                .into())
+        }
+        (None, None) => {
+            if ["declaration_digest", "schedule_version", "schedule_sha256"]
+                .iter()
+                .any(|k| !ev[*k].is_null())
+            {
+                return Err("event carries halt ceremony fields (declaration_digest / schedule_version / \
+                            schedule_sha256) without a stop_height"
+                    .into());
+            }
+        }
     }
     // rc.33: the all-producers gate. Malformed, unhashed, uncovered or newer than this agent: refused. A real
     // (non-rehearsal) producer ceremony needs one.
@@ -302,6 +387,32 @@ pub fn mainnet_binding(cfg: &Config, chain_id: &str) -> Value {
         "target_chain_id": cfg.ceremony.target_chain_id.as_ref().map(|t| t.to_lowercase()),
         // rc.33: the all-producers gate (null when the event has none).
         "producer_gate_sha256": co.and_then(|c| c.producer_gate.as_ref().map(|g| g.sha256.to_lowercase())),
+        // The halt ceremony's agreed stop height P (null without [halt_ceremony]).
+        "stop_height": cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height),
+        "declaration_digest": cfg.halt_ceremony.as_ref().and_then(|hc| hc.declaration_digest.as_ref().map(|d| d.to_lowercase())),
+        "schedule_version": cfg.halt_ceremony.as_ref().and_then(|hc| hc.schedule_version),
+        "schedule_sha256": cfg.halt_ceremony.as_ref().and_then(|hc| hc.schedule_sha256.as_ref().map(|d| d.to_lowercase())),
+    })
+}
+
+/// The halt ceremony: how many blocks before H an ARM must arrive (`HaltCeremony::arm_lead_blocks`, the same number the
+/// agent's ARM check uses), and why `head` is already too late for that. None = in time, or not a halt event.
+pub fn halt_arm_lead_problem(cfg: &Config, ev: &Value, h: u64, head: u64) -> Option<String> {
+    let hc = cfg.halt_ceremony.as_ref()?;
+    ev.get("stop_height").filter(|v| !v.is_null())?;
+    let lead = ev["freeze_lead_blocks"]
+        .as_u64()
+        .unwrap_or(cfg.ceremony.freeze_lead_blocks);
+    let needed = hc.arm_lead_blocks(lead);
+    (h < head.saturating_add(needed)).then(|| {
+        format!(
+            "H {h} is only {} blocks ahead of head {head}: the halt ceremony samples the finality lag for \
+             halt_ceremony.lag_window_ms = {} ms between ARM and the freeze, so ARM needs at least {needed} blocks of \
+             lead (freeze lead {lead} + the window + {} blocks of tolerance); publish an event with a later H",
+            h.saturating_sub(head),
+            hc.lag_window(),
+            crate::config::LAG_TOLERANCE_BLOCKS
+        )
     })
 }
 
@@ -331,7 +442,8 @@ pub fn mainnet_binding_problem(
         Some(b) => {
             let now = mainnet_binding(cfg, chain);
             let fields = ["event_id", "event_hash", "network", "chain_id", "h", "roster_sha256", "quorum", "early_abort",
-                "producer_gate_sha256", "target_chain_id"];
+                "producer_gate_sha256", "target_chain_id", "stop_height", "declaration_digest", "schedule_version",
+                "schedule_sha256"];
             // A binding journaled before rc.31 has no early_abort: it was off.
             let off = json!(false);
             let get = |v: &Value, f: &str| -> Value {
@@ -559,6 +671,41 @@ pub fn mainnet_event_problems(
             .is_some_and(|t| t.eq_ignore_ascii_case(source_chain_id))
     {
         out.push("the signed event's target_chain_id is the source chain_id: the cutover moves to a NEW chain_id".into());
+    }
+    // The halt ceremony's stop height P is the signed one.
+    let signed_p = ev["stop_height"].as_u64();
+    let cfg_p = cfg.halt_ceremony.as_ref().map(|hc| hc.stop_height);
+    if signed_p != cfg_p {
+        out.push(format!(
+            "the signed event's stop_height ({}) is not halt_ceremony.stop_height ({})",
+            signed_p.map(|p| p.to_string()).as_deref().unwrap_or("none"),
+            cfg_p.map(|p| p.to_string()).as_deref().unwrap_or("none")
+        ));
+    }
+    let signed_d = ev["declaration_digest"].as_str().map(str::to_lowercase);
+    let cfg_d = cfg
+        .halt_ceremony
+        .as_ref()
+        .and_then(|hc| hc.declaration_digest.as_ref().map(|d| d.to_lowercase()));
+    if signed_d != cfg_d
+        || ev["schedule_version"].as_u64()
+            != cfg
+                .halt_ceremony
+                .as_ref()
+                .and_then(|hc| hc.schedule_version)
+    {
+        out.push("the signed event's declaration_digest / schedule_version are not the config's halt_ceremony values".into());
+    }
+    if ev["schedule_sha256"].as_str().map(str::to_lowercase)
+        != cfg
+            .halt_ceremony
+            .as_ref()
+            .and_then(|hc| hc.schedule_sha256.as_ref().map(|d| d.to_lowercase()))
+    {
+        out.push(
+            "the signed event's schedule_sha256 is not the config's halt_ceremony.schedule_sha256"
+                .into(),
+        );
     }
     // rc.33: the config's producer gate is the signed one.
     let signed_gate = ev["producer_gate"]["sha256"]
@@ -829,6 +976,41 @@ pub fn derived_config(
             cer.remove("target_chain_id");
         }
     }
+    // The halt ceremony's agreed stop height P (validated by `validate_event`).
+    if let Some(p) = ev["stop_height"].as_u64() {
+        let hc = doc
+            .get_mut("halt_ceremony")
+            .and_then(|v| v.as_table_mut())
+            .ok_or("the event pins a stop_height but the config has no [halt_ceremony]")?;
+        hc.insert("stop_height".into(), toml::Value::Integer(p as i64));
+        match ev["declaration_digest"].as_str() {
+            Some(d) => hc.insert(
+                "declaration_digest".into(),
+                toml::Value::String(d.to_lowercase()),
+            ),
+            None => hc.remove("declaration_digest"),
+        };
+        match ev["schedule_version"].as_u64() {
+            Some(v) => hc.insert("schedule_version".into(), toml::Value::Integer(v as i64)),
+            None => hc.remove("schedule_version"),
+        };
+        match ev["schedule_sha256"].as_str() {
+            Some(d) => hc.insert(
+                "schedule_sha256".into(),
+                toml::Value::String(d.to_lowercase()),
+            ),
+            None => hc.remove("schedule_sha256"),
+        };
+    } else if let Some(hc) = doc.get_mut("halt_ceremony").and_then(|v| v.as_table_mut()) {
+        for k in [
+            "stop_height",
+            "declaration_digest",
+            "schedule_version",
+            "schedule_sha256",
+        ] {
+            hc.remove(k);
+        }
+    }
     let co = doc["coordination"]
         .as_table_mut()
         .ok_or("config has no [coordination]")?;
@@ -947,6 +1129,63 @@ pub fn run_ceremony_child(derived: &Path) -> Result<i32, String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// What `await` found when it held a halt event's published schedule hash against the node's live schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleCheck {
+    /// The live active schedule hashes to the pin (or the event / node has no halt ceremony).
+    Holds,
+    /// `get_producer_schedule` could not be read, after the retries: nothing is known about the schedule.
+    Unreadable(String),
+    /// It was read, and it is not the published schedule (or a change is staged).
+    Changed(String),
+}
+
+/// The halt ceremony, at `await`: the node's live active schedule against the event's published hash. The read is
+/// retried (`attempts`, `retry_ms` apart) so one failed request is not taken for a schedule change.
+pub(crate) fn await_schedule_check(
+    a: &ureq::Agent,
+    cfg: &Config,
+    ev: &Value,
+    attempts: u32,
+    retry_ms: u64,
+) -> ScheduleCheck {
+    let (Some(hc), Some(pin)) = (cfg.halt_ceremony.as_ref(), ev["schedule_sha256"].as_str()) else {
+        return ScheduleCheck::Holds;
+    };
+    let url = format!(
+        "{}/v1/chain/get_producer_schedule",
+        cfg.source.rpc_url.trim_end_matches('/')
+    );
+    let mut last = String::new();
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(retry_ms));
+        }
+        let live = match a.post(&url).send_json(json!({})) {
+            Ok(r) => match r.into_json::<Value>() {
+                Ok(v) => v,
+                Err(e) => {
+                    last = format!("bad json: {e}");
+                    continue;
+                }
+            },
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let version = ev["schedule_version"].as_u64().or(hc.schedule_version);
+        return match crate::halt::schedule_pin_problem(&live, pin, version) {
+            None => ScheduleCheck::Holds,
+            Some(why) => ScheduleCheck::Changed(format!("schedule pin: {why}")),
+        };
+    }
+    ScheduleCheck::Unreadable(format!(
+        "could not read the source's schedule (get_producer_schedule, {} attempts): {last}",
+        attempts.max(1)
+    ))
 }
 
 pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
@@ -1089,7 +1328,12 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                     .unwrap_or(true)
                 {
                     accepted = None;
-                    match validate_event(&ev, cfg, &co.network, head, co.min_lead_blocks) {
+                    let valid = validate_event(&ev, cfg, &co.network, head, co.min_lead_blocks)
+                        .and_then(|h| match await_schedule_check(&a, cfg, &ev, 3, 1000) {
+                            ScheduleCheck::Holds => Ok(h),
+                            ScheduleCheck::Unreadable(e) | ScheduleCheck::Changed(e) => Err(e),
+                        });
+                    match valid {
                         Ok(h) => {
                             accepted = Some((id.clone(), h, hash.clone()));
                             accepted_ev = ev.clone();
@@ -1111,6 +1355,32 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                             );
                             note(&format!("REJECTED event {id}: {e}"), &mut last_note);
                         }
+                    }
+                } else {
+                    match await_schedule_check(&a, cfg, &ev, 3, 1000) {
+                        ScheduleCheck::Holds => {}
+                        // An accepted halt event is held to its schedule pin on every poll: a schedule that changed
+                        // since withdraws the acceptance (no stale readiness); the next poll validates the event from
+                        // scratch.
+                        ScheduleCheck::Changed(e) => {
+                            accepted = None;
+                            write_state(
+                                cfg,
+                                &json!({"event_id": id, "accepted": false, "withdrawn": true, "reason": e}),
+                            );
+                            note(
+                                &format!("WITHDREW acceptance of event {id}: {e} (re-checked on every poll; a \
+                                          changed schedule needs a new pin and a new event)"),
+                                &mut last_note,
+                            );
+                        }
+                        // Nothing is known: the acceptance stands (ARM and the step right before the freeze read the
+                        // schedule again and refuse on unknown), and the failed read is reported as what it is.
+                        ScheduleCheck::Unreadable(e) => note(
+                            &format!("event {id} stays accepted, but {e}: retried on the next poll (ARM and the \
+                                      freeze refuse while it cannot be read)"),
+                            &mut last_note,
+                        ),
                     }
                 }
             }
@@ -1137,7 +1407,9 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                     .parent()
                     .unwrap_or(Path::new("."))
                     .join(format!("confirm-{id}"));
-                let missed = head.is_some_and(|x| *h < x + co.min_lead_blocks / 2);
+                let halt_late = head.and_then(|x| halt_arm_lead_problem(cfg, &accepted_ev, *h, x));
+                let missed =
+                    head.is_some_and(|x| *h < x + co.min_lead_blocks / 2) || halt_late.is_some();
                 if let Err(why) = &fresh {
                     note(&format!("ignoring arm for {id}: {why}"), &mut last_note);
                 } else if is_tombstoned(cfg, id) {
@@ -1148,7 +1420,10 @@ pub fn run_await(cfg: &Config, config_path: &Path) -> Result<i32, String> {
                 } else if missed {
                     // The window is gone for good (H too close to, or behind, the head): a terminal
                     // decision, recorded and reported, not a loop that re-reads the same ARM forever.
-                    let why = format!("ARM for {id} missed its window: H {h} is too close to head {head:?} (needs {} blocks of lead)", co.min_lead_blocks / 2);
+                    let why = match &halt_late {
+                        Some(p) => format!("ARM for {id} missed its window: {p}"),
+                        None => format!("ARM for {id} missed its window: H {h} is too close to head {head:?} (needs {} blocks of lead)", co.min_lead_blocks / 2),
+                    };
                     record_tombstone(cfg, id, "missed", &why);
                     write_state(
                         cfg,
@@ -1400,6 +1675,365 @@ mod tests {
             "journal_path = \"{}/journal.jsonl\"\n[ceremony]\nprofile = \"readiness\"\n[source]\nrpc_url = \"http://m\"\nproducer_api_url = \"http://m\"\n\
              [snapshot]\nstaged_path = \"/s\"\n[target]\nmetalgo_unit = \"m\"\nrpc_url = \"http://m\"\n", dir.display())).unwrap();
         Config::load(&p).unwrap()
+    }
+
+    /// A readiness-profile config (validation of the ceremony sections skipped), api mode (no roster or gate needed by
+    /// `validate_event`), with `extra` appended.
+    fn halt_event_cfg(dir: &Path, name: &str, extra: &str) -> Config {
+        let p = dir.join(name);
+        std::fs::write(&p, format!(
+            "journal_path = \"{}/journal.jsonl\"\n[ceremony]\nprofile = \"readiness\"\nmode = \"api\"\n[source]\nrpc_url = \"http://m\"\nproducer_api_url = \"http://m\"\n\
+             [snapshot]\nstaged_path = \"/s\"\n[target]\nmetalgo_unit = \"m\"\nrpc_url = \"http://m\"\n{extra}", dir.display())).unwrap();
+        Config::load(&p).unwrap()
+    }
+
+    const HALT_SECTION: &str =
+        "[halt_ceremony]\ncapture_dir = \"/cap\"\nconfirmations_dir = \"/conf\"\nmin_stop_window_blocks = 50\n";
+
+    #[test]
+    fn halt_await_and_the_agent_agree_on_how_late_arm_may_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = halt_event_cfg(dir.path(), "h.toml", HALT_SECTION);
+        let ev = json!({"type": "event", "network": "testnet", "event_id": "e1", "h": 1000, "stop_height": 1700,
+            "declaration_digest": "dd".repeat(32), "schedule_version": 7, "schedule_sha256": "5c".repeat(32)});
+        // 21 producers by default: one round of 126 s = 252 blocks, + freeze lead 24 + 2 = 278 blocks.
+        let needed = halt.halt_ceremony.as_ref().unwrap().arm_lead_blocks(24);
+        assert_eq!(needed, 278);
+        let e = validate_event(&ev, &halt, "testnet", Some(1000 - 277), 10).unwrap_err();
+        assert!(e.contains("at least 278 blocks of lead"), "{e}");
+        assert_eq!(
+            validate_event(&ev, &halt, "testnet", Some(1000 - 278), 10),
+            Ok(1000)
+        );
+        // The ARM check uses the same function: in time at 278 blocks, missed at 277.
+        assert!(halt_arm_lead_problem(&halt, &ev, 1000, 1000 - 278).is_none());
+        assert!(halt_arm_lead_problem(&halt, &ev, 1000, 1000 - 277).is_some());
+        // Without the halt ceremony nothing changes.
+        let plain = halt_event_cfg(dir.path(), "p.toml", "");
+        assert!(halt_arm_lead_problem(&plain, &ev, 1000, 999).is_none());
+    }
+
+    #[test]
+    fn halt_event_needs_a_valid_signed_stop_height_on_a_halt_ceremony_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = halt_event_cfg(dir.path(), "h.toml", HALT_SECTION);
+        let plain = halt_event_cfg(dir.path(), "p.toml", "");
+        let ev = |p: Option<u64>| {
+            let mut e = json!({"type": "event", "network": "testnet", "event_id": "e1", "h": 1000});
+            if let Some(p) = p {
+                e["stop_height"] = json!(p);
+                e["declaration_digest"] = json!("DD".repeat(32));
+                e["schedule_version"] = json!(7);
+                e["schedule_sha256"] = json!("5C".repeat(32));
+            }
+            e
+        };
+        assert_eq!(
+            validate_event(&ev(Some(1060)), &halt, "testnet", Some(100), 10),
+            Ok(1000)
+        );
+        let e = validate_event(&ev(None), &halt, "testnet", Some(100), 10).unwrap_err();
+        assert!(e.contains("no stop_height"), "{e}");
+        assert!(
+            validate_event(&ev(Some(1000)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("must be past H")
+        );
+        assert!(
+            validate_event(&ev(Some(1030)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("only 30 blocks")
+        );
+        assert!(
+            validate_event(&ev(Some(9000)), &halt, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("at most 4096")
+        );
+        let mut s = ev(Some(1060));
+        s["stop_height"] = json!("1060");
+        assert!(validate_event(&s, &halt, "testnet", Some(100), 10)
+            .unwrap_err()
+            .contains("not a block number"));
+        // The declaration digest and schedule version travel with P, and must match a locally typed value.
+        for (k, v, want) in [
+            ("declaration_digest", Value::Null, "no declaration_digest"),
+            ("declaration_digest", json!("xyz"), "no declaration_digest"),
+            ("schedule_version", Value::Null, "no schedule_version"),
+            ("schedule_sha256", Value::Null, "no schedule_sha256"),
+            ("schedule_sha256", json!("5c"), "no schedule_sha256"),
+        ] {
+            let mut e = ev(Some(1060));
+            e[k] = v;
+            let err = validate_event(&e, &halt, "testnet", Some(100), 10).unwrap_err();
+            assert!(err.contains(want), "{k}: {err}");
+        }
+        let pinned = halt_event_cfg(
+            dir.path(),
+            "d.toml",
+            &format!(
+                "{HALT_SECTION}declaration_digest = \"{}\"\nschedule_version = 8\n",
+                "ee".repeat(32)
+            ),
+        );
+        assert!(
+            validate_event(&ev(Some(1060)), &pinned, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("declaration_digest differs")
+        );
+        let mut stray = ev(None);
+        stray["declaration_digest"] = json!("dd".repeat(32));
+        assert!(validate_event(&stray, &plain, "testnet", Some(100), 10)
+            .unwrap_err()
+            .contains("without a stop_height"));
+        let mut stray = ev(None);
+        stray["schedule_sha256"] = json!("5c".repeat(32));
+        assert!(validate_event(&stray, &plain, "testnet", Some(100), 10)
+            .unwrap_err()
+            .contains("without a stop_height"));
+        // A locally typed schedule pin must be the signed one.
+        let pinned = halt_event_cfg(
+            dir.path(),
+            "s.toml",
+            &format!("{HALT_SECTION}schedule_sha256 = \"{}\"\n", "ee".repeat(32)),
+        );
+        assert!(
+            validate_event(&ev(Some(1060)), &pinned, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("schedule_sha256 differs")
+        );
+        // A node without the section refuses an event whose producers stop at P; an event without P is unchanged.
+        assert!(
+            validate_event(&ev(Some(1060)), &plain, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("no [halt_ceremony]")
+        );
+        assert_eq!(
+            validate_event(&ev(None), &plain, "testnet", Some(100), 10),
+            Ok(1000)
+        );
+        // A locally typed P must be the signed one.
+        let typed = halt_event_cfg(
+            dir.path(),
+            "t.toml",
+            &format!("{HALT_SECTION}stop_height = 1070\n"),
+        );
+        assert!(
+            validate_event(&ev(Some(1060)), &typed, "testnet", Some(100), 10)
+                .unwrap_err()
+                .contains("≠ local")
+        );
+        // The authenticated mainnet binding carries P (null without the section).
+        assert_eq!(mainnet_binding(&typed, "aa")["stop_height"], 1070);
+        assert!(mainnet_binding(&plain, "aa")["stop_height"].is_null());
+    }
+
+    /// Read one HTTP request completely (headers, then the body by content-length) before answering, so the client is
+    /// never reset while still sending.
+    fn read_whole_request(c: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut got: Vec<u8> = vec![];
+        let mut buf = [0u8; 1024];
+        loop {
+            let Ok(n) = c.read(&mut buf) else { return };
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One-shot local HTTP server answering every request with `body` (a nodeos stand-in; no network).
+    fn serve_json(body: Value, requests: usize) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut c, _)) = l.accept() else { return };
+                read_whole_request(&mut c);
+                let b = body.to_string();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A local HTTP server that answers the first `failures` requests with HTTP 500, then `body` once.
+    fn serve_json_after_failures(body: Value, failures: usize) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for i in 0..=failures {
+                let Ok((mut c, _)) = l.accept() else { return };
+                read_whole_request(&mut c);
+                let (status, b) = if i < failures {
+                    ("500 Internal Server Error", "{}".to_string())
+                } else {
+                    ("200 OK", body.to_string())
+                };
+                let _ = write!(c, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn halt_await_checks_the_live_schedule_against_the_pin_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::keys::format_public_k1(&[2u8; 33]);
+        let active = json!({"version": 7, "producers": [{"producer_name": "bpa",
+            "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}]}]});
+        let pin = crate::halt::PinnedSchedule::from_active(&active)
+            .unwrap()
+            .sha256_hex()
+            .unwrap();
+        // No connection pool: the stub closes every connection (a pooled stream reset on a closed socket can panic in
+        // ureq 2.x when the body is read).
+        let a = ureq::AgentBuilder::new().max_idle_connections(0).build();
+        let ev = json!({"stop_height": 1060, "schedule_version": 7, "schedule_sha256": pin});
+        let cfg_for = |url: &str, name: &str| {
+            let mut c = halt_event_cfg(dir.path(), name, HALT_SECTION);
+            c.source.rpc_url = url.to_string();
+            c
+        };
+        let same = cfg_for(
+            &serve_json(
+                json!({"active": active, "pending": null, "proposed": null}),
+                2,
+            ),
+            "a.toml",
+        );
+        assert_eq!(
+            await_schedule_check(&a, &same, &ev, 1, 0),
+            ScheduleCheck::Holds
+        );
+        assert_eq!(
+            await_schedule_check(&a, &same, &ev, 1, 0),
+            ScheduleCheck::Holds,
+            "every poll asks again"
+        );
+        let mut changed = active.clone();
+        changed["version"] = json!(8);
+        let moved = cfg_for(
+            &serve_json(
+                json!({"active": changed, "pending": null, "proposed": null}),
+                1,
+            ),
+            "b.toml",
+        );
+        match await_schedule_check(&a, &moved, &ev, 3, 0) {
+            ScheduleCheck::Changed(e) => assert!(
+                e.contains("schedule pin") && e.contains("not the published"),
+                "{e}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // A failed read is retried, and reported as unreadable, never as a changed schedule.
+        let flaky = cfg_for(
+            &serve_json_after_failures(
+                json!({"active": active, "pending": null, "proposed": null}),
+                1,
+            ),
+            "f.toml",
+        );
+        assert_eq!(
+            await_schedule_check(&a, &flaky, &ev, 3, 0),
+            ScheduleCheck::Holds
+        );
+        // A single read (what `await` did before the retry) takes the same failure as unreadable, at most.
+        let flaky_once = cfg_for(
+            &serve_json_after_failures(
+                json!({"active": active, "pending": null, "proposed": null}),
+                1,
+            ),
+            "g.toml",
+        );
+        assert!(matches!(
+            await_schedule_check(&a, &flaky_once, &ev, 1, 0),
+            ScheduleCheck::Unreadable(_)
+        ));
+        let down = cfg_for("http://127.0.0.1:9", "c.toml");
+        match await_schedule_check(&a, &down, &ev, 3, 0) {
+            ScheduleCheck::Unreadable(e) => {
+                assert!(
+                    e.contains("could not read") && e.contains("3 attempts"),
+                    "{e}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn halt_derived_config_carries_the_signed_stop_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("c.toml");
+        std::fs::write(&src, format!("journal_path = \"/j\"\n[ceremony]\nfreeze_height = 0\n[snapshot]\nstaged_path = \"/s\"\n[coordination]\nurl = \"https://mc\"\nnetwork = \"testnet\"\n{HALT_SECTION}")).unwrap();
+        let out = dir.path().join("d.toml");
+        derived_config(
+            &src,
+            &json!({"type": "event", "event_id": "e7", "h": 900, "stop_height": 990,
+                "declaration_digest": "DD".repeat(32), "schedule_version": 7, "schedule_sha256": "5C".repeat(32)}),
+            None,
+            &out,
+        )
+        .unwrap();
+        let d: toml::Value = toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(
+            d["halt_ceremony"]["declaration_digest"].as_str(),
+            Some("dd".repeat(32).as_str())
+        );
+        assert_eq!(d["halt_ceremony"]["schedule_version"].as_integer(), Some(7));
+        assert_eq!(
+            d["halt_ceremony"]["schedule_sha256"].as_str(),
+            Some("5c".repeat(32).as_str())
+        );
+        assert_eq!(d["halt_ceremony"]["stop_height"].as_integer(), Some(990));
+        assert_eq!(
+            d["halt_ceremony"]["min_stop_window_blocks"].as_integer(),
+            Some(50)
+        );
+        derived_config(
+            &out,
+            &json!({"type": "event", "event_id": "e8", "h": 901}),
+            None,
+            &out,
+        )
+        .unwrap();
+        let d: toml::Value = toml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!(
+            d["halt_ceremony"].get("stop_height").is_none(),
+            "a stale P is not inherited"
+        );
+        assert!(
+            d["halt_ceremony"].get("schedule_sha256").is_none(),
+            "nor a stale pin"
+        );
+        let plain = dir.path().join("plain.toml");
+        std::fs::write(&plain, "journal_path = \"/j\"\n[ceremony]\nfreeze_height = 0\n[snapshot]\nstaged_path = \"/s\"\n[coordination]\nurl = \"https://mc\"\nnetwork = \"testnet\"\n").unwrap();
+        assert!(derived_config(
+            &plain,
+            &json!({"type": "event", "event_id": "e9", "h": 900, "stop_height": 990}),
+            None,
+            &out
+        )
+        .unwrap_err()
+        .contains("no [halt_ceremony]"));
     }
 
     /// Review: an abort was only an in-memory flag; a relay that later omitted it, or a restart,
