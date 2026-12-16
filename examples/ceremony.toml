@@ -226,6 +226,24 @@ auto_rollback = true                 # on abort BEFORE ignition: resume the sour
                                                    # Refused for an XPR mainnet chain_id.
 
 # -----------------------------------------------------------------------------
+# [producer_identity] — halt ceremony only: which producer each validator signs
+# as on the new chain. The same node list on every validator (the coordinator's
+# file), public keys only. Check it with `pulse-cutover identity --config <this>`.
+# See docs/HALT-CEREMONY.md "Per-node producer identity" and the worked example
+# in examples/ceremony-upstream-rehearsal.toml.
+# -----------------------------------------------------------------------------
+# [producer_identity]
+# mode = "per-node"            # "per-node" (default) or "shared" (older rehearsals; refused for XPR mainnet)
+# genesis_producer = "bpa"     # the name every node boots with; its registered key must be the genesis initial_key
+# this_node = "node1"          # which entry below is this host
+# [[producer_identity.nodes]]
+# node = "node1"
+# producer = "bpa"
+# signing_key = "PUB_K1_..."   # this node's block-signing public key
+# [[producer_identity.nodes]]
+# node = "node3"               # a validator with no producer: no producer, no signing_key
+
+# -----------------------------------------------------------------------------
 # [hooks] — shell commands at key moments. Producer mode's production profile
 # requires on_freeze, post_ignite, on_live and on_abort.
 # -----------------------------------------------------------------------------
